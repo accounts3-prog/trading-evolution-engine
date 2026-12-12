@@ -27,6 +27,16 @@ def test_guard_rejects_live_endpoint_and_keys():
     PaperAccountGuard.check_credentials("PKTESTKEY1234567890", "secret")
 
 
+def test_guard_accepts_real_sdk_paper_client_and_rejects_live_enum():
+    """Uses the SDK's own objects: the paper client's base URL must pass, the live enum must fail."""
+    from alpaca.common.enums import BaseURL
+    from alpaca.trading.client import TradingClient
+    client = TradingClient("PKTESTKEY1234567890", "secret", paper=True)   # no network call
+    PaperAccountGuard.check_endpoint(client._base_url)
+    with pytest.raises(PaperVerificationError):
+        PaperAccountGuard.check_endpoint(BaseURL.TRADING_LIVE)
+
+
 def test_guard_rejects_non_paper_account():
     PaperAccountGuard.check_account(acct())
     with pytest.raises(PaperVerificationError):

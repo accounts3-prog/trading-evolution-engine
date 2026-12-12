@@ -168,8 +168,9 @@ class PaperAccountGuard:
             raise PaperVerificationError("API key does not have the paper prefix 'PK'")
 
     @staticmethod
-    def check_endpoint(base_url: str) -> None:
-        url = str(base_url).rstrip("/")
+    def check_endpoint(base_url) -> None:
+        # alpaca-py stores the URL as a BaseURL enum; str() of it is the member name, not the URL
+        url = str(getattr(base_url, "value", base_url)).rstrip("/")
         if url != PAPER_TRADING_URL:
             raise PaperVerificationError(f"trading endpoint is not the paper endpoint (got {url!r})")
 
