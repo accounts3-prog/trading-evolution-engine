@@ -1,0 +1,31 @@
+# ---------------------------------------------------------------------------
+# INDEPENDENT RISK LIMITS
+# ---------------------------------------------------------------------------
+# Read ONLY by risk/risk_manager.py. No research agent (strategy generation,
+# evolution, evaluation, market research) imports or writes this file.
+# The supervisor records this file's SHA-256 at startup and halts trading if
+# it changes while the engine is running. Edit it only while the engine is
+# stopped. Values are fractions of account equity unless stated otherwise.
+# Conservative defaults for a paper account.
+# ---------------------------------------------------------------------------
+
+max_position_pct: 0.10            # largest single position, fraction of equity
+max_portfolio_exposure_pct: 0.50  # total long market value / equity
+max_daily_loss_pct: 0.02          # halt new buys after a 2% intraday loss
+max_drawdown_pct: 0.10            # halt new buys after a 10% drop from peak equity
+max_positions: 5                  # simultaneous open positions
+max_orders_per_day: 20
+max_orders_per_minute: 5
+max_order_value_usd: 5000.0
+min_order_value_usd: 1.0
+min_share_price_usd: 5.0
+max_price_deviation_pct: 0.10     # order reference price vs last close
+max_bar_age_days: 5               # newest daily bar must be this fresh (calendar days)
+max_quote_age_seconds: 900        # reference price must be this fresh
+duplicate_window_minutes: 1440    # same symbol+side+strategy blocked within window
+require_market_open: true
+# While halted by a loss/drawdown/supervisor/data halt, sells that only REDUCE an existing
+# long position may still pass (so exits are not trapped). A global EMERGENCY STOP blocks
+# every order regardless of this setting.
+allow_risk_reducing_sells_when_halted: true
+unusual_activity_orders_5min: 10  # more submissions than this in 5 minutes halts trading

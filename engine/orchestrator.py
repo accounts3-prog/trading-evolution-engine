@@ -1,0 +1,389 @@
+"""Wires all components together and runs them on a schedule (paper) or a simulated clock.
+
+Paper mode    : AlpacaPaperBroker + AlpacaMarketData, APScheduler cron jobs in US/Eastern.
+Simulation    : SimulatedBroker + SyntheticMarketData, deterministic day-by-day loop. Used for
+                offline verification of the whole pipeline without credentials.
+"""
+from __future__ import annotations
+
+import logging
+import random
+import signal
+import threading
+import time
+from datetime import date, datetime, timedelta, timezone
+from typing import Dict, List, Optional
+from zoneinfo import ZoneInfo
+
+from agents.evaluation_agent import EvaluationAgent
+from agents.evolution_agent import EvolutionAgent
+from agents.llm import LLMAdvisor
+from agents.market_research_agent import MarketResearchAgent
+from agents.risk_agent import RiskAgent
+from agents.strategy_generation_agent import StrategyGenerationAgent
+from agents.supervisor_agent import SupervisorAgent
+from config.settings import DATA_DIR, AppConfig, Secrets
+from database.database import Database
+from database.models import AgentStatus, ResearchReport, StrategyStatus as SS
+from engine.backtesting_engine import build_panel
+from engine.broker import AlpacaPaperBroker, Broker, ClockInfo, SimulatedBroker
+from engine.evolution_engine import BacktestCache
+from engine.execution_engine import ExecutionEngine
+from engine.market_data import (AlpacaMarketData, MarketDataProvider, MarketDataStore,
+                                SyntheticMarketData, check_quality, data_hash)
+from engine.strategy_repository import StrategyRepository
+from engine.universe import select_universe
+from engine.validation_engine import make_splits
+from notifications.notifier import Notifier
+from risk.risk_manager import RiskManager
+
+log = logging.getLogger(__name__)
+ET = ZoneInfo("America/New_York")
+
+
+class TradingEvolutionEngine:
+    def __init__(self, cfg: AppConfig, secrets: Secrets, db: Database, broker: Broker,
+                 provider: MarketDataProvider, risk: Optional[RiskManager] = None,
+                 notifier: Optional[Notifier] = None, seed: int = 42,
+                 clock_fn=lambda: datetime.now(timezone.utc), kill_switch=None):
+        self.cfg, self.secrets, self.db = cfg, secrets, db
+        self.broker, self.provider = broker, provider
+        self.clock_fn = clock_fn
+        self.mode = broker.mode
+        self.notifier = notifier or Notifier(db, secrets)
+        self.store = MarketDataStore(db, provider)
+        self.now_naive = lambda: clock_fn().astimezone(timezone.utc).replace(tzinfo=None)
+        if risk is None:
+            ks = kill_switch or DATA_DIR / ("EMERGENCY_STOP_SIM" if broker.mode == "simulation" else "EMERGENCY_STOP")
+            risk = RiskManager(db, kill_switch=ks, now_fn=self.now_naive)
+        self.risk = risk
+        self.repo = StrategyRepository(db)
+        self.rng = random.Random(seed)
+        llm = LLMAdvisor(cfg.agents, secrets) if cfg.agents.llm_enabled else None
+
+        self.execution = ExecutionEngine(db, broker, self.risk, self.store, cfg, self.notifier, self.universe,
+                                         now_fn=self.now_naive)
+        # --- the six agents ---
+        self.research = MarketResearchAgent(db, cfg, llm)
+        self.generator = StrategyGenerationAgent(db, self.repo, llm)
+        self.evaluation = EvaluationAgent(db, self.repo, cfg)
+        self.risk_agent = RiskAgent(db, self.risk, broker, self.notifier,
+                                    on_emergency=lambda why: self.execution.cancel_all_open_orders(why))
+        self.evolution = EvolutionAgent(db, self.repo, cfg, self.generator, self.evaluation.evaluator, self.notifier)
+        self.supervisor = SupervisorAgent(db, broker, self.risk, self.notifier,
+                                          lambda: self.store.last_day(cfg.universe.benchmark),
+                                          restart_hook=self._ensure_jobs, clock_fn=clock_fn)
+        self.scheduler = None
+        self._stop = threading.Event()
+        self._last_snapshot = 0.0
+        db.set_state("engine", {"mode": self.mode, "risk_limits_sha256": self.risk.limits_hash,
+                                "started": datetime.now(timezone.utc).isoformat()})
+
+    # ------------------------------------------------------------------ factories
+    @classmethod
+    def for_paper(cls, cfg: AppConfig, secrets: Secrets, db: Database) -> "TradingEvolutionEngine":
+        key = secrets.alpaca_api_key.get_secret_value() if secrets.alpaca_api_key else ""
+        sec = secrets.alpaca_secret_key.get_secret_value() if secrets.alpaca_secret_key else ""
+        broker = AlpacaPaperBroker(key, sec, cfg.data.feed)   # verifies paper account or raises
+        return cls(cfg, secrets, db, broker, AlpacaMarketData(key, sec, cfg.data.feed))
+
+    # ------------------------------------------------------------------ helpers
+    def universe(self) -> List[str]:
+        u = self.db.get_state("universe")
+        return list(u["symbols"]) if u and u.get("symbols") else list(self.cfg.universe.candidates)
+
+    def _load(self, as_of: date):
+        return self.store.load(self.universe(), start=as_of - timedelta(days=self.cfg.universe.history_days * 2),
+                               end=as_of)
+
+    # ------------------------------------------------------------------ jobs
+    def job_data_refresh(self, as_of: Optional[date] = None) -> dict:
+        as_of = as_of or self.clock_fn().astimezone(ET).date()
+        self.store.refresh(self.cfg.universe.candidates, as_of, self.cfg.universe.history_days)
+        bars = self.store.load(self.cfg.universe.candidates, end=as_of)
+        tradable = None
+        if isinstance(self.broker, AlpacaPaperBroker):
+            try:
+                tradable = self.broker.get_tradable_assets()
+            except Exception as exc:  # noqa: BLE001
+                log.warning("asset list unavailable (%s); skipping tradability filter", type(exc).__name__)
+        sel = select_universe(self.cfg.universe, bars, tradable)
+        q = check_quality({s: bars[s] for s in sel.symbols if s in bars}, as_of, 5, self.cfg.universe.benchmark)
+        self.db.set_state("universe", {"symbols": sel.symbols, "rejected": sel.rejected, "as_of": str(as_of),
+                                       "quality_ok": q.ok, "quality_issues": q.issues[:20]})
+        if not q.ok:
+            self.notifier.notify("warning", "system_failure", "Data quality issues: " + "; ".join(q.issues[:5]))
+        return {"symbols": sel.symbols, "quality_ok": q.ok}
+
+    def job_research_cycle(self, as_of: Optional[date] = None, force: bool = False) -> dict:
+        as_of = as_of or self.clock_fn().astimezone(ET).date()
+        bars = self._load(as_of)
+        bench = self.cfg.universe.benchmark
+        if bench not in bars:
+            log.warning("research skipped: no benchmark data")
+            return {"skipped": "no data"}
+        last_bar = bars[bench].index.max()
+        prev = (self.db.get_state("last_research") or {}).get("bar")
+        if not force and prev == str(last_bar):
+            return {"skipped": "no new bar since last research cycle"}
+        t0 = time.time()
+        panel = build_panel(bars, bench)
+        splits = make_splits(panel["close"].index, self.cfg.validation)
+        cache = BacktestCache(data_hash(bars))
+        market = self.research.run_cycle(bars, last_bar) or {}
+        regime = market.get("regime", "unknown")
+        fwd = self.evaluation.evaluate_paper(panel, last_bar, cache)
+        pop = self.evolution.manage_population(panel, last_bar, cache)
+        bred = self.evolution.breed(regime, self.rng)
+        ev = self.evaluation.evaluate_candidates(panel, splits, cache)
+        admitted = self.evolution.admit(last_bar)
+        self.evolution.learning_report(last_bar, regime)
+        self.db.set_state("last_research", {"bar": str(last_bar), "ts": datetime.now(timezone.utc).isoformat(),
+                                            "seconds": round(time.time() - t0, 1)})
+        return {"regime": regime, "forward": len(fwd), "population": pop, "generation": bred.get("generation"),
+                "created": len(bred.get("created", [])), "validated": len(ev["passed"]),
+                "admitted": len(admitted) + len(pop.get("admitted", []))}
+
+    def execution_blocked(self) -> Optional[str]:
+        sus = self.db.get_state("execution_suspended") or {}
+        if sus.get("active"):
+            return "supervisor suspension: " + "; ".join(sus.get("reasons", []))
+        if self.risk.is_emergency():
+            return "emergency stop engaged"
+        return None
+
+    def job_execution(self, now: Optional[datetime] = None) -> dict:
+        now = now or self.clock_fn()
+        session = str(now.astimezone(ET).date())
+        if (self.db.get_state("last_execution") or {}).get("session") == session:
+            # at most one rebalance per trading session, even across restarts
+            return {"skipped": f"already executed for session {session}"}
+        blocked = self.execution_blocked()
+        if blocked:
+            # Risk halts (non-emergency) still let the rebalance try risk-reducing sells; the
+            # risk manager rejects everything else. Supervisor suspensions skip entirely.
+            log.warning("execution skipped: %s", blocked)
+            return {"skipped": blocked}
+        champ = self.repo.champion()
+        s = self.execution.rebalance(champ, now)
+        if s.error is None:
+            self.db.set_state("last_execution", {"session": session, "champion": s.champion,
+                                                 "submitted": len(s.submitted), "rejected": len(s.rejected)})
+        result = {"champion": s.champion, "submitted": len(s.submitted), "rejected": len(s.rejected),
+                  "targets": s.targets, "error": s.error}
+        log.info("execution: %s", result)
+        return result
+
+    def job_risk_monitor(self) -> Optional[dict]:
+        m = self.risk_agent.monitor()
+        if time.time() - self._last_snapshot > 300 or self.mode == "simulation":
+            self.execution.snapshot()
+            self._last_snapshot = time.time()
+        return m
+
+    def job_order_monitor(self) -> dict:
+        return self.execution.monitor_orders()
+
+    def job_supervisor(self) -> dict:
+        return self.supervisor.check()
+
+    def job_daily_report(self, as_of: Optional[date] = None) -> dict:
+        as_of = as_of or self.clock_fn().astimezone(ET).date()
+        a = self.broker.get_account()
+        champ = self.repo.champion()
+        counts = self.repo.counts()
+        daily = a.equity / a.last_equity - 1 if a.last_equity else 0.0
+        start_eq = (self.db.get_state("initial_equity") or {}).get("value", a.equity)
+        with self.db.session() as s:
+            from database.models import OrderRecord
+            day0 = datetime.combine(as_of, datetime.min.time())
+            todays = s.query(OrderRecord).filter(OrderRecord.created_at >= day0,
+                                                 OrderRecord.created_at < day0 + timedelta(days=1)).all()
+            orders = [{"symbol": o.symbol, "side": o.side, "qty": o.qty, "status": o.status} for o in todays]
+        payload = {"equity": a.equity, "cash": a.cash, "daily_pnl_pct": daily, "total_pnl": a.equity - start_eq,
+                   "champion": champ.id if champ else None, "strategy_counts": counts, "orders": orders,
+                   "halt": self.risk.halt_status(), "health": self.db.get_state("health")}
+        text = (f"{as_of}: equity ${a.equity:,.2f} ({daily:+.2%} today, ${a.equity - start_eq:+,.2f} total). "
+                f"Champion: {champ.id if champ else 'none (cash)'}. Orders today: {len(orders)}. "
+                f"Strategies: {counts}.")
+        with self.db.session() as s:
+            s.add(ResearchReport(kind="daily", title=f"Daily performance report {as_of}", summary=text, payload=payload))
+        self.notifier.notify("info", "daily_summary", text)
+        if abs(daily) > 0.015:
+            self.notifier.notify("warning", "performance", f"Large daily move {daily:+.2%}")
+        if self.db.is_sqlite and self.mode != "simulation":
+            self.db.backup(DATA_DIR / "backups")
+        return payload
+
+    # ------------------------------------------------------------------ live scheduling
+    def _job_specs(self):
+        from apscheduler.triggers.cron import CronTrigger
+        from apscheduler.triggers.interval import IntervalTrigger
+        sc = self.cfg.schedule
+        tz = ZoneInfo(sc.timezone)
+
+        def cron(hhmm):
+            h, m = hhmm.split(":")
+            return CronTrigger(day_of_week="mon-fri", hour=int(h), minute=int(m), timezone=tz)
+        return [
+            ("data_refresh", self._safe(self.job_data_refresh), cron(sc.data_refresh)),
+            ("research_cycle", self._safe(self.job_research_cycle), cron(sc.evolution)),
+            ("execution", self._safe(self.job_execution), cron(sc.execution)),
+            ("daily_report", self._safe(self.job_daily_report), cron(sc.daily_report)),
+            ("risk_monitor", self._safe(self.job_risk_monitor), IntervalTrigger(seconds=sc.risk_monitor_seconds)),
+            ("order_monitor", self._safe(self.job_order_monitor), IntervalTrigger(seconds=sc.order_monitor_seconds)),
+            ("supervisor", self._safe(self.job_supervisor), IntervalTrigger(seconds=sc.supervisor_seconds)),
+        ]
+
+    def _safe(self, fn):
+        def wrapped(*a, **k):
+            try:
+                return fn(*a, **k)
+            except Exception as exc:  # noqa: BLE001 - the supervisor sees agent errors in the DB
+                log.exception("job %s failed: %s", fn.__name__, exc)
+                from engine.broker import PaperVerificationError
+                if isinstance(exc, PaperVerificationError):
+                    self.notifier.notify("critical", "emergency", f"Paper account verification failed: {exc}")
+                    from risk.emergency_shutdown import engage_emergency_stop
+                    engage_emergency_stop(self.risk, f"paper verification failed: {exc}", "orchestrator")
+                    self.stop()
+        wrapped.__name__ = fn.__name__
+        return wrapped
+
+    def _ensure_jobs(self) -> List[str]:
+        """Supervisor hook: re-add any scheduled job that disappeared."""
+        if self.scheduler is None or not self.scheduler.running:
+            return []
+        present = {j.id for j in self.scheduler.get_jobs()}
+        restarted = []
+        for jid, fn, trig in self._job_specs():
+            if jid not in present:
+                self.scheduler.add_job(fn, trig, id=jid, coalesce=True, max_instances=1, misfire_grace_time=300)
+                restarted.append(jid)
+        return restarted
+
+    def start(self, block: bool = True) -> None:
+        from apscheduler.schedulers.background import BackgroundScheduler
+        log.info("starting engine in %s mode", self.mode)
+        acct = self.broker.get_account()
+        if not self.db.get_state("initial_equity"):
+            self.db.set_state("initial_equity", {"value": acct.equity, "ts": datetime.now(timezone.utc).isoformat()})
+        self._recover()
+        self.scheduler = BackgroundScheduler(timezone=ZoneInfo(self.cfg.schedule.timezone),
+                                             job_defaults={"coalesce": True, "max_instances": 1,
+                                                           "misfire_grace_time": 300})
+        for jid, fn, trig in self._job_specs():
+            self.scheduler.add_job(fn, trig, id=jid)
+        self.scheduler.start()
+        self.notifier.notify("info", "info", f"Engine started ({self.mode}); equity ${acct.equity:,.2f}")
+        if not block:
+            return
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                signal.signal(sig, lambda *_: self.stop())
+            except ValueError:
+                pass
+        while not self._stop.is_set():
+            self._stop.wait(1.0)
+        self._shutdown()
+
+    def _recover(self) -> None:
+        """After a restart: sync order statuses, refresh stale data, catch up a missed research cycle."""
+        try:
+            self.job_order_monitor()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("order sync on startup failed: %s", exc)
+        as_of = self.clock_fn().astimezone(ET).date()
+        last = self.store.last_day(self.cfg.universe.benchmark)
+        if last is None or (as_of - last).days >= 1:
+            self._safe(self.job_data_refresh)()
+        self._safe(self.job_supervisor)()
+        if not self.db.get_state("last_research") or self.store.last_day(self.cfg.universe.benchmark) and \
+                (self.db.get_state("last_research") or {}).get("bar") != str(self.store.last_day(self.cfg.universe.benchmark)):
+            threading.Thread(target=self._safe(self.job_research_cycle), daemon=True, name="catchup-research").start()
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    def _shutdown(self) -> None:
+        log.info("graceful shutdown: waiting for running jobs")
+        if self.scheduler:
+            self.scheduler.shutdown(wait=True)
+        with self.db.session() as s:
+            for row in s.query(AgentStatus):
+                row.status = "stopped"
+                row.current_task = ""
+        self.notifier.notify("info", "info", "Engine stopped gracefully")
+
+
+# =========================================================================== simulation
+class Simulation:
+    """Day-by-day replay over synthetic data. Each simulated session:
+         09:45 ET  execution at the day's open price
+         16:00 ET  risk monitoring at the close, broker marks the close
+         16:30 ET  data refresh (adds today's bar), research/evolution cycle, daily report
+    """
+
+    def __init__(self, cfg: AppConfig, secrets: Secrets, db: Database, days: int = 60, seed: int = 7,
+                 total_days: int = 1500, research_every: int = 1, kill_switch=None,
+                 notifier: Optional[Notifier] = None):
+        self.cfg = cfg
+        self.provider = SyntheticMarketData(seed=seed, n_days=total_days)
+        cal = list(self.provider.calendar)
+        self.calendar = cal
+        self.start_idx = len(cal) - days
+        self.i = self.start_idx
+        self.phase = "open"
+        self.research_every = max(1, research_every)
+        self.broker = SimulatedBroker(cfg.backtest.initial_capital, self._price, self._clock,
+                                      cfg.backtest.slippage_bps)
+        self.engine = TradingEvolutionEngine(cfg, secrets, db, self.broker, self.provider, notifier=notifier,
+                                             seed=seed, clock_fn=self._now, kill_switch=kill_switch)
+
+    @property
+    def today(self) -> date:
+        return self.calendar[self.i]
+
+    def _now(self) -> datetime:
+        hh, mm = (9, 45) if self.phase == "open" else (16, 30)
+        return datetime(self.today.year, self.today.month, self.today.day, hh, mm, tzinfo=ET).astimezone(timezone.utc)
+
+    def _clock(self) -> ClockInfo:
+        return ClockInfo(is_open=self.phase in ("open", "close"), timestamp=self._now())
+
+    def _price(self, symbol: str):
+        df = self.provider._series(symbol)
+        row = df.loc[self.today]
+        return (float(row["open"]) if self.phase == "open" else float(row["close"])), self._now()
+
+    def run(self, progress: bool = True) -> List[dict]:
+        e = self.engine
+        # seed history up to the day before the simulation starts
+        self.phase = "after"
+        e.store.refresh(self.cfg.universe.candidates, self.calendar[self.i - 1], self.cfg.universe.history_days)
+        e.job_data_refresh(self.calendar[self.i - 1])
+        e.db.set_state("initial_equity", {"value": self.cfg.backtest.initial_capital})
+        e.job_research_cycle(self.calendar[self.i - 1], force=True)
+        log_rows = []
+        for n, self.i in enumerate(range(self.start_idx, len(self.calendar))):
+            self.phase = "open"
+            e.job_supervisor()
+            ex = e.job_execution(self._now())
+            e.job_order_monitor()
+            self.phase = "close"
+            e.job_risk_monitor()
+            self.phase = "after"
+            e.job_data_refresh(self.today)
+            rc = e.job_research_cycle(self.today) if n % self.research_every == 0 else {}
+            rep = e.job_daily_report(self.today)
+            self.broker.mark_close()
+            row = {"day": str(self.today), "equity": round(rep["equity"], 2), "champion": rep["champion"],
+                   "orders": ex.get("submitted", 0), "rejected": ex.get("rejected", 0),
+                   "skipped": ex.get("skipped"), "counts": rep["strategy_counts"],
+                   "generation": rc.get("generation")}
+            log_rows.append(row)
+            if progress:
+                print(f"{row['day']} equity={row['equity']:>11,.2f} champion={row['champion'] or '-':24s} "
+                      f"orders={row['orders']} rejected={row['rejected']} gen={row['generation']} "
+                      f"active={sum(v for k, v in row['counts'].items() if k in SS.ACTIVE)}", flush=True)
+        return log_rows

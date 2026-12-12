@@ -1,0 +1,72 @@
+# Research / evolution / scheduling settings. Risk limits live in risk_limits.yaml.
+
+universe:
+  # Candidate symbols. The universe module filters these by liquidity,
+  # price and Alpaca tradability before use. Stocks and ETFs only.
+  candidates: [SPY, QQQ, IWM, DIA, XLK, XLF, XLE, XLV, XLY, XLP, XLI, XLU,
+               AAPL, MSFT, NVDA, AMZN, GOOGL, META, JPM, UNH, XOM, HD, COST, PG]
+  benchmark: SPY
+  min_avg_dollar_volume: 50000000   # 20-day average, USD
+  min_price: 10.0
+  max_symbols: 20
+  history_days: 1500                # calendar days of daily bars to keep
+
+data:
+  feed: iex                          # iex (free) or sip (paid subscription)
+  timeframe: day
+
+backtest:
+  commission_bps: 0.0                # Alpaca has no commission on US equities
+  slippage_bps: 5.0                  # per side
+  initial_capital: 100000.0
+
+validation:
+  train_frac: 0.60
+  validation_frac: 0.20              # remaining 0.20 is the untouched test holdout
+  embargo_days: 5
+  walk_forward_folds: 4
+  min_train_trades: 10
+  min_validation_trades: 5
+  min_train_sharpe: 0.30
+  min_validation_sharpe: 0.20
+  min_test_sharpe: 0.00
+  min_profit_factor: 1.05
+  max_validation_drawdown: 0.25
+  max_test_drawdown: 0.25
+  min_sharpe_retention: 0.30         # validation sharpe >= 30% of train sharpe
+  min_walk_forward_pass_rate: 0.50
+
+evolution:
+  population_size: 12                # candidates generated per cycle
+  max_challengers: 10
+  mutation_rate: 0.35
+  crossover_rate: 0.30
+  random_rate: 0.35                  # remainder = regime-guided generation
+  elite_count: 4
+
+paper_trading:
+  min_forward_days: 20               # forward observation before a challenger may compete
+  min_forward_trades: 3
+  min_forward_sharpe: 0.50
+  max_forward_drawdown: 0.15
+  champion_margin: 0.10              # challenger score must beat champion by 10%
+  confirmations_required: 3          # consecutive evaluation cycles
+  elimination_fail_streak: 5         # consecutive failing evaluations before elimination
+  min_days_before_elimination: 30
+  champion_max_drawdown: 0.20        # champion demoted to cash beyond this forward DD
+
+schedule:
+  timezone: America/New_York
+  data_refresh: "16:30"              # after close
+  research: "16:45"
+  evolution: "17:00"
+  execution: "09:45"
+  daily_report: "17:30"
+  risk_monitor_seconds: 60
+  supervisor_seconds: 60
+  order_monitor_seconds: 120
+
+agents:
+  llm_enabled: false                 # optional Claude commentary/proposals
+  llm_model: claude-opus-5-5
+  llm_max_calls_per_day: 10
