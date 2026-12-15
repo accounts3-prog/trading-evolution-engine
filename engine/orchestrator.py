@@ -6,6 +6,7 @@ Simulation    : SimulatedBroker + SyntheticMarketData, deterministic day-by-day 
 """
 from __future__ import annotations
 
+import hashlib
 import logging
 import random
 import signal
@@ -92,9 +93,34 @@ class TradingEvolutionEngine:
         broker = connect_paper_broker(cfg, secrets)           # verifies paper account or raises
         key, sec = secrets.alpaca_api_key.get_secret_value(), secrets.alpaca_secret_key.get_secret_value()
         provider = AlpacaCryptoData(key, sec) if cfg.is_crypto else AlpacaMarketData(key, sec, cfg.data.feed)
-        return cls(cfg, secrets, db, broker, provider)
+        engine = cls(cfg, secrets, db, broker, provider)
+        engine._reserve_excess_capital()
+        return engine
 
     # ------------------------------------------------------------------ helpers
+    def _reserve_excess_capital(self) -> None:
+        """Fix, once per database, how much of the paper account is ignored. It is tied to the account:
+        applying it to another one, or on top of full-balance history, would look like a huge loss or gain."""
+        limit = self.cfg.execution.capital_limit_usd
+        rec = self.db.get_state("capital")
+        if not limit and not rec:
+            return
+        acct = self.broker.get_account()
+        ident = hashlib.sha256(acct.account_number.encode()).hexdigest()[:12]
+        if rec is None:
+            reserved = max(0.0, acct.equity - limit)
+            if reserved and self.db.get_state("initial_equity"):
+                raise RuntimeError("this database already has history for the full account balance. Rename the "
+                                   f"folder {DATA_DIR} and start again with a fresh record.")
+            rec = {"account": ident, "limit": limit, "reserved": reserved}
+            self.db.set_state("capital", rec)
+        if rec["account"] != ident or rec["limit"] != limit:
+            raise RuntimeError("the Alpaca account or capital_limit_usd changed since this database was created. "
+                               f"Rename the folder {DATA_DIR} and start again with a fresh record.")
+        self.broker.reserved_cash = float(rec["reserved"])
+        if rec["reserved"]:
+            log.info("using $%.0f of the account; $%.0f is ignored", limit, rec["reserved"])
+
     def _claim_database(self) -> None:
         """One database belongs to one market for good, so the two bots can never mix state."""
         owner = (self.db.get_state("market") or {}).get("asset_class")

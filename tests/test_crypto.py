@@ -228,3 +228,44 @@ def test_crypto_champion_trades_end_to_end_in_simulation(cfg, tmp_path):
     assert all(o.qty * o.ref_price <= 5_000 for o in filled)
     a = s.broker.get_account()
     assert a.cash > 0 and a.long_market_value / a.equity < 0.25 * 1.2
+
+
+# ------------------------------------------------------------------ capital limit
+def _paper(db, cfg, tmp_path, acct):
+    """Engine on the real paper broker class, with only the network call replaced."""
+    b = object.__new__(AlpacaPaperCryptoBroker)
+    b._require_verified, b._get_account_unverified = lambda: None, lambda: acct[0]
+    e = TradingEvolutionEngine(cfg, Secrets(_env_file=None), db, b, None, notifier=NullNotifier(),
+                               kill_switch=tmp_path / "KS")
+    e._reserve_excess_capital()
+    return e
+
+
+def test_large_account_is_treated_as_the_capital_limit(db, cfg, tmp_path):
+    acct = [account(1_000_000, 1_000_000)]
+    e = _paper(db, cfg, tmp_path, acct)
+    a = e.broker.get_account()
+    assert (a.equity, a.cash, a.last_equity) == (100_000, 100_000, 100_000)
+    e.risk.monitor(a)
+    acct[0] = account(997_900, 995_000, 2_900)                  # lost $2,100: 2.1% of 100k, 0.2% of 1M
+    e = _paper(db, cfg, tmp_path, acct)                         # the amount stays fixed across restarts
+    assert e.broker.get_account().equity == 97_900
+    e.risk.monitor(e.broker.get_account())
+    assert e.risk.halt_status()["kind"] == "daily_loss"
+
+
+def test_capital_limit_refuses_old_history_or_another_account(db, cfg, tmp_path):
+    db.set_state("initial_equity", {"value": 1_000_000})
+    with pytest.raises(RuntimeError, match="already has history"):
+        _paper(db, cfg, tmp_path, [account(1_000_000, 1_000_000)])
+    db.set_state("initial_equity", {})
+    _paper(db, cfg, tmp_path, [account(1_000_000, 1_000_000)])
+    other = account(100_000)
+    other.account_number = "PA7654321"
+    with pytest.raises(RuntimeError, match="changed"):
+        _paper(db, cfg, tmp_path, [other])
+
+
+def test_small_account_and_stock_bot_are_not_adjusted(db, cfg, tmp_path):
+    assert _paper(db, cfg, tmp_path, [account(60_000, 60_000)]).broker.get_account().equity == 60_000
+    assert get_config().execution.capital_limit_usd is None

@@ -157,6 +157,9 @@ class ExecutionCfg(BaseModel):
     # Fractional (crypto) orders only: ignore adjustments smaller than this fraction of equity, so fees
     # are not wasted on daily drift. Full exits are never ignored.
     rebalance_band_pct: float = Field(0.005, ge=0, le=0.05)
+    # Treat a larger paper account as if it had started with this much; the excess is never counted, so
+    # sizing, daily loss and drawdown all work on this amount. None = use the whole account.
+    capital_limit_usd: Optional[float] = Field(None, ge=1000)
 
 
 class ScheduleCfg(BaseModel):

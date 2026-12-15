@@ -15,7 +15,7 @@ import random
 import threading
 import time
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Dict, List, Optional, Tuple
 
@@ -186,6 +186,7 @@ class PaperAccountGuard:
 class AlpacaPaperBroker(Broker):
     mode = "paper"
     time_in_force = "day"
+    reserved_cash = 0.0       # part of the account the engine must ignore (execution.capital_limit_usd)
 
     def __init__(self, api_key: str, secret_key: str, data_feed: str = "iex"):
         from alpaca.data.enums import DataFeed
@@ -229,7 +230,9 @@ class AlpacaPaperBroker(Broker):
         self._require_verified()
         acct = self._get_account_unverified()
         PaperAccountGuard.check_account(acct)
-        return acct
+        r = self.reserved_cash
+        return replace(acct, equity=acct.equity - r, last_equity=acct.last_equity - r, cash=acct.cash - r,
+                       buying_power=acct.buying_power - r) if r else acct
 
     @with_retry()
     def get_positions(self) -> List[PositionInfo]:

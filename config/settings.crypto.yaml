@@ -20,6 +20,7 @@ data:
 
 execution:
   rebalance_band_pct: 0.005          # skip adjustments under 0.5% of equity (full exits always go through)
+  capital_limit_usd: 100000          # treat a larger paper account as if it started with this much
 
 backtest:
   commission_bps: 25.0               # Alpaca tier-1 taker fee, charged on every market order

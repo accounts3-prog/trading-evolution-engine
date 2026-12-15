@@ -98,6 +98,9 @@ limits, database, logs and emergency stop. Both can run at once.
   decision a day from daily bars; 24/7 means seven sessions a week, not constant trading.
 - **Limits (`config/risk_limits.crypto.yaml`):** 5% per position, 25% total, 5 positions, $5,000 per order,
   2% loss since midnight UTC, 8% drawdown. Only `COIN/USD` symbols, no shorting or leverage.
+- **Capital:** a paper account larger than $100,000 is treated as if it started with $100,000
+  (`execution.capital_limit_usd`), so sizes and loss limits work as designed. Alpaca's site still shows the full
+  balance. Changing the account or this number needs a fresh `data\crypto` folder; the bot refuses otherwise.
 - **Costs:** 25 bps Alpaca taker fee plus 25 bps slippage per side, so about 1% per round trip.
 - Alpaca's crypto volume covers only its own small venue, so treat volume-based strategies with suspicion.
 
@@ -146,7 +149,7 @@ agents/                    the six agents (below) + optional LLM advisor
 notifications/             local DB + log; optional e-mail / Telegram
 dashboard/                 Streamlit: Overview + 6 pages
 scripts/                   operator CLIs and Windows launchers
-tests/                     89 tests: risk, paper-only guarantees, crypto, strategies, backtest, evolution, integration
+tests/                     92 tests: risk, paper-only guarantees, crypto, strategies, backtest, evolution, integration
 ```
 
 ### Agents
@@ -210,7 +213,7 @@ SHA-256-pinned at start-up. A changed file stops order approval until restart, a
 | 13 Notifications | done (local + log); e-mail/Telegram code paths untested without credentials |
 | 14 Extended paper observation | **pending**: run `main.py run` for several weeks on your paper account |
 
-Latest results: 89/89 tests pass. An offline 25-day relaxed-gate simulation selects a champion, places
+Latest results: 92/92 tests pass. An offline 25-day relaxed-gate simulation selects a champion, places
 risk-checked orders, and replaces the champion when a challenger qualifies. With the default (strict)
 gates on synthetic random-walk data, most candidates are eliminated at the holdout. This is expected: it
 shows the anti-overfitting gate working.
