@@ -119,7 +119,7 @@ agents/                    the six agents (below) + optional LLM advisor
 notifications/             local DB + log; optional e-mail / Telegram
 dashboard/                 Streamlit: Overview + 6 pages
 scripts/                   operator CLIs and Windows launchers
-tests/                     69 tests: risk, paper-only guarantees, strategies, backtest, evolution, integration
+tests/                     74 tests: risk, paper-only guarantees, strategies, backtest, evolution, integration
 ```
 
 ### Agents
@@ -151,7 +151,8 @@ stored permanently.
 - **Champion:** a challenger replaces the champion only if it beats the champion on the same window by
   a margin, 3 evaluations in a row. If nothing qualifies, the engine holds cash.
 - **Memory:** a configuration that already failed under the same market regime is not regenerated
-  (fingerprint dedupe). Per-family learning statistics steer future generation.
+  (fingerprint dedupe). A candidate whose daily returns correlate 0.99 or more with a tracked strategy is
+  eliminated as a duplicate (`evolution.duplicate_correlation`). Per-family learning statistics steer future generation.
 
 ### Risk model (`config/risk_limits.yaml`, defaults)
 
@@ -169,7 +170,7 @@ SHA-256-pinned at start-up. A changed file stops order approval until restart, a
 |---|---|
 | 1 Environment and plan | done |
 | 2 Config, logging, database | done, tested |
-| 3 Broker (paper guard) and market data | done; guard unit-tested; live Alpaca connection **not yet run** (needs your paper keys) |
+| 3 Broker (paper guard) and market data | done; guard unit-tested; paper account connection, prices and history download verified |
 | 4 Universe and indicators | done, tested (causality tests) |
 | 5 Strategy templates | done, tested (8 families + composite; injection rejected) |
 | 6 Backtesting and validation | done, tested (no look-ahead, costs, splits, walk-forward) |
@@ -182,14 +183,14 @@ SHA-256-pinned at start-up. A changed file stops order approval until restart, a
 | 13 Notifications | done (local + log); e-mail/Telegram code paths untested without credentials |
 | 14 Extended paper observation | **pending**: run `main.py run` for several weeks on your paper account |
 
-Latest results: 69/69 tests pass. An offline 25-day relaxed-gate simulation selects a champion, places
+Latest results: 74/74 tests pass. An offline 25-day relaxed-gate simulation selects a champion, places
 risk-checked orders, and replaces the champion when a challenger qualifies. With the default (strict)
 gates on synthetic random-walk data, most candidates are eliminated at the holdout. This is expected: it
 shows the anti-overfitting gate working.
 
 ## 7. Known limitations and next steps
 
-- **Needs your Alpaca paper keys** to run phases 3 and 14 against the real paper API.
+- No order has been placed through the real paper API yet (that needs a champion).
 - Daily bars only; execution is one rebalance per session with market orders. Intraday and limit orders are not implemented.
 - The IEX feed (free) has partial volume. The SIP feed needs an Alpaca data subscription (`data.feed: sip`).
 - The ML family often produces few trades under default thresholds, which is legitimate behaviour.

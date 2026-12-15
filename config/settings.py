@@ -93,6 +93,7 @@ class EvolutionCfg(BaseModel):
     crossover_rate: float = Field(0.30, ge=0, le=1)
     random_rate: float = Field(0.35, ge=0, le=1)
     elite_count: int = Field(4, ge=1)
+    duplicate_correlation: float = Field(0.99, gt=0.5, le=1)
 
 
 class PaperTradingCfg(BaseModel):

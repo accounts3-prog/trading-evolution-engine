@@ -9,6 +9,7 @@ Neither class touches risk limits or submits orders.
 from __future__ import annotations
 
 import logging
+import math
 import random
 from dataclasses import dataclass
 from datetime import date
@@ -53,6 +54,31 @@ class StrategyEvaluator:
                 "cost_model": {"commission_bps": self.costs.commission_bps, "slippage_bps": self.costs.slippage_bps},
                 "execution": "signal at close t, fill at open t+1"}
 
+    def find_duplicate(self, st: Strategy, panel: Panel, splits: Splits,
+                       cache: BacktestCache) -> Optional[Tuple[str, float]]:
+        """Closest tracked strategy that trades (almost) identically to `st`, if any.
+
+        Fingerprints only catch equal settings; different settings can still produce the same trades.
+        Uses the research window only, so nothing about the test holdout leaks out.
+        """
+        a, b = splits.train[0], splits.validation[1]
+        mine = cache.get(st, panel, self.costs).window(a, b).returns
+        best: Optional[Tuple[str, float]] = None
+        for other in self.repo.by_status(SS.VALIDATION, *SS.ACTIVE):
+            if other.id == st.id:
+                continue
+            try:
+                theirs = cache.get(other, panel, self.costs).window(a, b).returns
+            except Exception as exc:  # noqa: BLE001 - one bad strategy must not block the others
+                log.warning("duplicate check skipped %s: %s", other.id, exc)
+                continue
+            if mine.std() == 0 or theirs.std() == 0:
+                continue
+            c = float(mine.corr(theirs))
+            if math.isfinite(c) and c >= self.cfg.evolution.duplicate_correlation and (best is None or c > best[1]):
+                best = (other.id, c)
+        return best
+
     def evaluate_research(self, st: Strategy, panel: Panel, splits: Splits, cache: BacktestCache) -> dict:
         """GENERATED -> BACKTESTING -> VALIDATION -> PAPER_TRADING (or ELIMINATED)."""
         self.repo.transition(st.id, SS.BACKTESTING, self.AGENT)
@@ -78,6 +104,13 @@ class StrategyEvaluator:
         if not gate.passed:
             self.repo.transition(st.id, SS.ELIMINATED, self.AGENT, reason="; ".join(gate.reasons))
             return {"passed": False, "stage": "research", "reasons": gate.reasons, "fitness": fitness}
+        dup = self.find_duplicate(st, panel, splits, cache)
+        if dup:
+            reason = f"duplicate: trades like {dup[0]} (correlation {dup[1]:.3f})"
+            self.repo.update(st.id, validation_metrics={**self.repo.get(st.id).validation_metrics,
+                                                        "duplicate_of": dup[0]})
+            self.repo.transition(st.id, SS.ELIMINATED, self.AGENT, reason=reason)
+            return {"passed": False, "stage": "duplicate", "reasons": [reason], "fitness": fitness}
         self.repo.transition(st.id, SS.VALIDATION, self.AGENT, detail={"fitness": fitness})
         # Final holdout - read here only, never returned to the generator as a score.
         a, b = splits.test
@@ -154,7 +187,8 @@ class EvolutionEngine:
         """Best strategies by research fitness that passed the research gate (any status), so
         successful characteristics are preserved even after the strategy itself is retired."""
         pool = [s for s in self.repo.all()
-                if s.fitness is not None and (s.validation_metrics or {}).get("research_passed")]
+                if s.fitness is not None and (s.validation_metrics or {}).get("research_passed")
+                and not s.validation_metrics.get("duplicate_of")]
         pool.sort(key=lambda s: s.fitness, reverse=True)
         return pool[: self.cfg.evolution.elite_count]
 

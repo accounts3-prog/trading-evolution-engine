@@ -145,9 +145,10 @@ class StrategyRepository:
                 d["fitness_n"] += 1
 
         for st in rows:
-            bump(out["by_family"], st.family, st)
-            bump(out["by_origin"], st.origin, st)
-            bump(out["by_regime_family"], f"{st.regime_at_creation}|{st.family}", st)
+            if not (st.validation_metrics or {}).get("duplicate_of"):   # a copy says nothing about its family
+                bump(out["by_family"], st.family, st)
+                bump(out["by_origin"], st.origin, st)
+                bump(out["by_regime_family"], f"{st.regime_at_creation}|{st.family}", st)
             if st.status == SS.ELIMINATED and st.elimination_reason:
                 key = st.elimination_reason.split(";")[0].split(":")[0][:60]
                 key = "".join(ch for ch in key if not ch.isdigit()).strip()

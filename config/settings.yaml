@@ -43,6 +43,7 @@ evolution:
   crossover_rate: 0.30
   random_rate: 0.35                  # remainder = regime-guided generation
   elite_count: 4
+  duplicate_correlation: 0.99        # daily-return correlation at which two strategies count as copies
 
 paper_trading:
   min_forward_days: 20               # forward observation before a challenger may compete

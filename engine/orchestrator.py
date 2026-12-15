@@ -11,7 +11,7 @@ import random
 import signal
 import threading
 import time
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time as dtime, timedelta, timezone
 from typing import Dict, List, Optional
 from zoneinfo import ZoneInfo
 
@@ -39,6 +39,7 @@ from risk.risk_manager import RiskManager
 
 log = logging.getLogger(__name__)
 ET = ZoneInfo("America/New_York")
+BAR_COMPLETE = dtime(16, 15)     # US/Eastern; regular close plus settling time
 
 
 class TradingEvolutionEngine:
@@ -92,13 +93,19 @@ class TradingEvolutionEngine:
         u = self.db.get_state("universe")
         return list(u["symbols"]) if u and u.get("symbols") else list(self.cfg.universe.candidates)
 
+    def last_closed_day(self) -> date:
+        """Latest date whose daily bar can be complete. Before the close, today's bar is still forming:
+        using it would feed partial prices to research and make the evening cycle look already done."""
+        now = self.clock_fn().astimezone(ET)
+        return now.date() if now.time() >= BAR_COMPLETE else now.date() - timedelta(days=1)
+
     def _load(self, as_of: date):
         return self.store.load(self.universe(), start=as_of - timedelta(days=self.cfg.universe.history_days * 2),
                                end=as_of)
 
     # ------------------------------------------------------------------ jobs
     def job_data_refresh(self, as_of: Optional[date] = None) -> dict:
-        as_of = as_of or self.clock_fn().astimezone(ET).date()
+        as_of = as_of or self.last_closed_day()
         self.store.refresh(self.cfg.universe.candidates, as_of, self.cfg.universe.history_days)
         bars = self.store.load(self.cfg.universe.candidates, end=as_of)
         tradable = None
@@ -116,7 +123,7 @@ class TradingEvolutionEngine:
         return {"symbols": sel.symbols, "quality_ok": q.ok}
 
     def job_research_cycle(self, as_of: Optional[date] = None, force: bool = False) -> dict:
-        as_of = as_of or self.clock_fn().astimezone(ET).date()
+        as_of = as_of or self.last_closed_day()
         bars = self._load(as_of)
         bench = self.cfg.universe.benchmark
         if bench not in bars:
@@ -293,7 +300,7 @@ class TradingEvolutionEngine:
             self.job_order_monitor()
         except Exception as exc:  # noqa: BLE001
             log.warning("order sync on startup failed: %s", exc)
-        as_of = self.clock_fn().astimezone(ET).date()
+        as_of = self.last_closed_day()
         last = self.store.last_day(self.cfg.universe.benchmark)
         if last is None or (as_of - last).days >= 1:
             self._safe(self.job_data_refresh)()
