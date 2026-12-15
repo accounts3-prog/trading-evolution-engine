@@ -9,6 +9,8 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
+from config.settings import DAYS_PER_YEAR
+
 
 def sma(x: pd.DataFrame, n: int) -> pd.DataFrame:
     return x.rolling(n, min_periods=n).mean()
@@ -68,7 +70,7 @@ def zscore(x: pd.DataFrame, n: int) -> pd.DataFrame:
 
 
 def realized_vol(close: pd.DataFrame, n: int = 20) -> pd.DataFrame:
-    return np.log(close).diff().rolling(n, min_periods=n).std() * np.sqrt(252)
+    return np.log(close).diff().rolling(n, min_periods=n).std() * np.sqrt(DAYS_PER_YEAR)
 
 
 def rolling_percentile(x: pd.DataFrame, n: int) -> pd.DataFrame:

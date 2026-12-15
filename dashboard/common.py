@@ -19,7 +19,7 @@ import pandas as pd  # noqa: E402
 import streamlit as st  # noqa: E402
 from sqlalchemy import select  # noqa: E402
 
-from config.settings import DATA_DIR, default_database_url, get_secrets  # noqa: E402
+from config.settings import CRYPTO, DATA_DIR, MARKET, default_database_url, get_secrets  # noqa: E402
 from database.database import Database  # noqa: E402
 
 
@@ -66,9 +66,10 @@ def frame(model, order_col=None, limit: int = 1000, where=None) -> pd.DataFrame:
 
 
 def header(title: str) -> None:
-    st.set_page_config(page_title=f"TEE - {title}", layout="wide")
+    bot = "Crypto bot" if MARKET == CRYPTO else "US stock bot"
+    st.set_page_config(page_title=f"{bot} - {title}", layout="wide")
     m = mode()
-    st.sidebar.markdown(f"**Mode:** `{m}`  \nPaper trading only - no live trading exists.")
+    st.sidebar.markdown(f"**{bot}**  \n**Mode:** `{m}`  \nPaper trading only - no live trading exists.")
     st.sidebar.caption("Start with `streamlit run dashboard/app.py -- --mode simulation` to view the simulator DB.")
     halt = (db().get_state("health") or {}).get("halt") or {}
     with db().session() as s:

@@ -125,6 +125,13 @@ class ExecutionEngine:
             except Exception as exc:  # noqa: BLE001
                 summary.skipped.append(f"{sym}: no price ({type(exc).__name__})")
                 continue
+            if self.cfg.is_crypto:
+                qty, side = self._fractional_order(targets.get(sym, 0.0) * equity, have, float(px), equity)
+                if qty > 0:
+                    intents.append(OrderIntent(sid, sym, side, qty, float(px), ts,
+                                               client_order_id(sid, sym, side, now.date()),
+                                               reason=f"target {targets.get(sym, 0):.2%} of equity"))
+                continue
             want = math.floor(targets.get(sym, 0.0) * equity / px) if px > 0 else 0
             delta = want - have
             if abs(delta) < 1:
@@ -160,6 +167,20 @@ class ExecutionEngine:
                                  f"{len(summary.rejected)} order(s) rejected by risk: "
                                  + "; ".join(f"{r['side']} {r['symbol']}: {r['violations'][0]}" for r in summary.rejected[:5]))
         return summary
+
+    def _fractional_order(self, target_usd: float, have: float, px: float, equity: float) -> tuple:
+        """(qty, side) moving a holding towards target_usd, or (0, side) if not worth a fee. Quantities
+        are cut (never rounded up) to Alpaca's 9 decimals, so a sell cannot exceed the holding."""
+        L = self.risk.limits
+        delta = target_usd / px - have if px > 0 else 0.0
+        side = "buy" if delta > 0 else "sell"
+        smallest = L.min_order_value_usd
+        if target_usd > 0:
+            smallest = max(smallest, self.cfg.execution.rebalance_band_pct * equity)
+        if abs(delta) * px < smallest:
+            return 0.0, side
+        qty = math.floor(min(abs(delta), L.max_order_value_usd * 0.98 / px) * 1e9) / 1e9
+        return qty, side
 
     def _record(self, o: OrderIntent, status: str, decision: dict, cid: Optional[str] = None,
                 error: Optional[str] = None) -> None:

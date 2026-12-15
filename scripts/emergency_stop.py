@@ -1,6 +1,8 @@
 """Engage the emergency stop from the command line (works even if the engine is not running).
 
-    python scripts/emergency_stop.py "reason" [--mode paper|simulation] [--cancel-orders]
+    python scripts/emergency_stop.py "reason" [--mode paper|simulation] [--cancel-orders] [--market crypto]
+
+Each bot has its own stop: this one stops the US stock bot unless --market crypto is given.
 
 --cancel-orders also connects to the Alpaca PAPER account and cancels open orders this engine placed.
 If the database is unreachable the kill-switch file alone still blocks all orders.
@@ -8,7 +10,7 @@ If the database is unreachable the kill-switch file alone still blocks all order
 import argparse
 
 import _bootstrap  # noqa: F401
-from config.settings import DATA_DIR, default_database_url, ensure_dirs, get_secrets
+from config.settings import DATA_DIR, MARKET, default_database_url, ensure_dirs, get_config, get_secrets
 
 
 def main() -> int:
@@ -20,7 +22,7 @@ def main() -> int:
     ensure_dirs()
     ks = DATA_DIR / ("EMERGENCY_STOP_SIM" if a.mode == "simulation" else "EMERGENCY_STOP")
     ks.write_text(f"cli: {a.reason}\n", encoding="utf-8")      # first: stops trading even if the rest fails
-    print(f"kill-switch file written: {ks}")
+    print(f"[{MARKET}] kill-switch file written: {ks}")
     from database.database import Database
     from risk.emergency_shutdown import engage_emergency_stop
     from risk.risk_manager import RiskManager
@@ -36,10 +38,9 @@ def main() -> int:
         from sqlalchemy import select
 
         from database.models import OrderRecord
-        from engine.broker import AlpacaPaperBroker
+        from engine.broker import connect_paper_broker
         from engine.execution_engine import FINAL_ORDER_STATES
-        s = get_secrets()
-        b = AlpacaPaperBroker(s.alpaca_api_key.get_secret_value(), s.alpaca_secret_key.get_secret_value())
+        b = connect_paper_broker(get_config(), get_secrets())
         with db.session() as sess:
             ids = [r.broker_order_id for r in sess.scalars(select(OrderRecord).where(
                 OrderRecord.mode == "paper", OrderRecord.broker_order_id.is_not(None),

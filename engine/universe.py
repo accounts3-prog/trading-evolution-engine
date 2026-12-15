@@ -11,8 +11,8 @@ from config.settings import UniverseCfg
 
 log = logging.getLogger(__name__)
 
-# Excluded instrument types for this version (no leveraged/inverse products, crypto, options, futures).
-EXCLUDED_SUFFIXES = ("USD",)  # crypto pairs such as BTCUSD
+# Excluded instrument types for this version (no leveraged/inverse products, options, futures).
+EXCLUDED_SUFFIXES = ("USD",)  # crypto in the old BTCUSD spelling; the crypto bot uses BTC/USD
 EXCLUDED_SYMBOLS = {"TQQQ", "SQQQ", "UPRO", "SPXU", "SOXL", "SOXS", "UVXY", "SVXY", "TNA", "TZA"}
 
 
@@ -29,7 +29,7 @@ def select_universe(cfg: UniverseCfg, bars: Dict[str, pd.DataFrame],
     rejected: Dict[str, str] = {}
     stats: Dict[str, dict] = {}
     for sym in cfg.candidates:
-        if sym in EXCLUDED_SYMBOLS or (len(sym) > 5 and sym.endswith(EXCLUDED_SUFFIXES)):
+        if sym in EXCLUDED_SYMBOLS or ("/" not in sym and len(sym) > 5 and sym.endswith(EXCLUDED_SUFFIXES)):
             rejected[sym] = "excluded instrument type"
             continue
         if tradable is not None and not tradable.get(sym, {}).get("tradable", False):

@@ -185,6 +185,7 @@ class PaperAccountGuard:
 # --------------------------------------------------------------------------- alpaca
 class AlpacaPaperBroker(Broker):
     mode = "paper"
+    time_in_force = "day"
 
     def __init__(self, api_key: str, secret_key: str, data_feed: str = "iex"):
         from alpaca.data.enums import DataFeed
@@ -234,7 +235,7 @@ class AlpacaPaperBroker(Broker):
     def get_positions(self) -> List[PositionInfo]:
         self._require_verified()
         self._limiter.acquire()
-        return [PositionInfo(symbol=p.symbol, qty=float(p.qty), avg_entry_price=float(p.avg_entry_price),
+        return [PositionInfo(symbol=self._symbol(p.symbol), qty=float(p.qty), avg_entry_price=float(p.avg_entry_price),
                              market_value=float(p.market_value or 0), current_price=float(p.current_price or 0),
                              unrealized_pl=float(p.unrealized_pl or 0))
                 for p in self._trading.get_all_positions()]
@@ -245,7 +246,7 @@ class AlpacaPaperBroker(Broker):
         from alpaca.trading.requests import MarketOrderRequest
 
         self._require_verified()
-        req = MarketOrderRequest(symbol=symbol, qty=qty, side=OrderSide(side), time_in_force=TimeInForce.DAY,
+        req = MarketOrderRequest(symbol=symbol, qty=qty, side=OrderSide(side), time_in_force=TimeInForce(self.time_in_force),
                                  client_order_id=client_order_id)
         for attempt in range(3):
             self._limiter.acquire()
@@ -307,6 +308,10 @@ class AlpacaPaperBroker(Broker):
         assets = self._trading.get_all_assets(GetAssetsRequest(status=AssetStatus.ACTIVE, asset_class=AssetClass.US_EQUITY))
         return {a.symbol: {"tradable": a.tradable, "exchange": str(a.exchange)} for a in assets}
 
+    @staticmethod
+    def _symbol(sym: str) -> str:
+        return sym
+
     def ping(self) -> bool:
         try:
             self.get_clock()
@@ -326,6 +331,58 @@ class AlpacaPaperBroker(Broker):
                          submitted_at=o.submitted_at)
 
 
+class AlpacaPaperCryptoBroker(AlpacaPaperBroker):
+    """Same paper account guard and order path, for spot crypto quoted in USD."""
+
+    time_in_force = "ioc"      # Alpaca accepts gtc/ioc for crypto; ioc leaves nothing resting unattended
+
+    def __init__(self, api_key: str, secret_key: str, max_spread_bps: float = 100.0):
+        from alpaca.data.historical import CryptoHistoricalDataClient
+        super().__init__(api_key, secret_key)
+        self._data = CryptoHistoricalDataClient(api_key, secret_key)
+        self.max_spread_bps = max_spread_bps
+
+    @staticmethod
+    def _symbol(sym: str) -> str:
+        """Alpaca reports positions as BTCUSD but takes orders and data requests as BTC/USD."""
+        return f"{sym[:-3]}/USD" if "/" not in sym and sym.endswith("USD") and len(sym) > 4 else sym
+
+    def get_clock(self) -> ClockInfo:
+        c = super().get_clock()          # still a real API call: it doubles as the connectivity check
+        return ClockInfo(is_open=True, timestamp=c.timestamp)
+
+    @with_retry()
+    def get_latest_price(self, symbol: str) -> Tuple[float, datetime]:
+        """Quote midpoint: trades on quiet coins can be hours old while quotes update every minute."""
+        from alpaca.data.requests import CryptoLatestQuoteRequest
+        self._limiter.acquire()
+        q = self._data.get_crypto_latest_quote(CryptoLatestQuoteRequest(symbol_or_symbols=symbol))[symbol]
+        bid, ask = float(q.bid_price), float(q.ask_price)
+        if bid <= 0 or ask < bid:
+            raise BrokerError(f"{symbol}: unusable quote {bid}/{ask}")
+        mid = (bid + ask) / 2
+        if (ask - bid) / mid * 1e4 > self.max_spread_bps:
+            raise BrokerError(f"{symbol}: spread {(ask - bid) / mid * 1e4:.0f} bps is too wide to trade")
+        return mid, q.timestamp
+
+    @with_retry()
+    def get_tradable_assets(self) -> Dict[str, dict]:
+        from alpaca.trading.enums import AssetClass, AssetStatus
+        from alpaca.trading.requests import GetAssetsRequest
+        self._limiter.acquire()
+        assets = self._trading.get_all_assets(GetAssetsRequest(status=AssetStatus.ACTIVE, asset_class=AssetClass.CRYPTO))
+        return {a.symbol: {"tradable": a.tradable, "exchange": str(a.exchange)} for a in assets}
+
+
+def connect_paper_broker(cfg, secrets) -> AlpacaPaperBroker:
+    """The one way to open the real broker: verifies the paper account or raises."""
+    key = secrets.alpaca_api_key.get_secret_value() if secrets.alpaca_api_key else ""
+    sec = secrets.alpaca_secret_key.get_secret_value() if secrets.alpaca_secret_key else ""
+    if cfg.is_crypto:
+        return AlpacaPaperCryptoBroker(key, sec, cfg.data.max_spread_bps)
+    return AlpacaPaperBroker(key, sec, cfg.data.feed)
+
+
 # --------------------------------------------------------------------------- simulated
 @dataclass
 class _SimPos:
@@ -340,7 +397,9 @@ class SimulatedBroker(Broker):
     mode = "simulation"
 
     def __init__(self, initial_cash: float, price_fn: Callable[[str], Tuple[float, datetime]],
-                 clock_fn: Callable[[], ClockInfo], slippage_bps: float = 5.0):
+                 clock_fn: Callable[[], ClockInfo], slippage_bps: float = 5.0,
+                 fee_bps: float = 0.0):
+        self.fee = fee_bps / 1e4       # charged on what you receive: coins when buying, cash when selling
         self.cash = initial_cash
         self.positions: Dict[str, _SimPos] = {}
         self.orders: Dict[str, OrderInfo] = {}
@@ -391,15 +450,16 @@ class SimulatedBroker(Broker):
             if cost > self.cash + 1e-6:
                 status = "rejected"
             else:
-                pos.avg = (pos.avg * pos.qty + cost) / (pos.qty + qty)
-                pos.qty += qty
+                got = qty * (1 - self.fee)
+                pos.avg = (pos.avg * pos.qty + cost) / (pos.qty + got)
+                pos.qty += got
                 self.cash -= cost
         else:
             if qty > pos.qty + 1e-9:
                 status = "rejected"
             else:
                 pos.qty -= qty
-                self.cash += fill * qty
+                self.cash += fill * qty * (1 - self.fee)
                 if pos.qty <= 1e-9:
                     pos.qty, pos.avg = 0.0, 0.0
         o = OrderInfo(client_order_id, f"sim-{len(self.orders)+1}", symbol, side, qty, status,
@@ -434,5 +494,6 @@ def utc_now() -> datetime:
 
 
 __all__ = ["AccountInfo", "PositionInfo", "OrderInfo", "ClockInfo", "Broker", "AlpacaPaperBroker",
+           "AlpacaPaperCryptoBroker", "connect_paper_broker",
            "SimulatedBroker", "PaperAccountGuard", "PaperVerificationError", "BrokerError",
            "FINAL_ORDER_STATES", "PAPER_TRADING_URL", "LIVE_TRADING_URL", "with_retry", "timedelta", "field"]

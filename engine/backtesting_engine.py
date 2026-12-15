@@ -72,8 +72,8 @@ def regime_labels(benchmark_close: pd.Series) -> pd.Series:
     b = benchmark_close
     s50, s200 = b.rolling(50, min_periods=50).mean(), b.rolling(200, min_periods=200).mean()
     trend = np.where((b > s200) & (s50 > s200), "bull", np.where((b < s200) & (s50 < s200), "bear", "sideways"))
-    vol = np.log(b).diff().rolling(20, min_periods=20).std() * np.sqrt(252)
-    pct = vol.rolling(252, min_periods=60).rank(pct=True)
+    vol = np.log(b).diff().rolling(20, min_periods=20).std() * np.sqrt(M.TRADING_DAYS)
+    pct = vol.rolling(M.TRADING_DAYS, min_periods=60).rank(pct=True)
     vlab = np.where(pct > 0.8, "highvol", np.where(pct < 0.3, "lowvol", "normalvol"))
     lab = pd.Series([f"{t}_{v}" for t, v in zip(trend, vlab)], index=b.index)
     return lab.where(s200.notna(), "warmup")

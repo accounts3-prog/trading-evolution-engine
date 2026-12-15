@@ -6,6 +6,8 @@
     python main.py research-once      one data refresh + research/evolution cycle, no trading
     python main.py status             print engine state from the database
 
+Add  --market crypto  to any command to use the separate crypto bot (own settings, limits, keys, data).
+
 There is no live-trading mode.
 """
 from __future__ import annotations
@@ -19,7 +21,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from config.logging_setup import setup_logging  # noqa: E402
-from config.settings import default_database_url, ensure_dirs, get_config, get_secrets  # noqa: E402
+from config.settings import MARKET, check_separate_credentials, default_database_url, ensure_dirs, get_config, get_secrets  # noqa: E402
 from database.database import Database  # noqa: E402
 
 log = logging.getLogger("main")
@@ -33,9 +35,10 @@ def _db(secrets, mode: str) -> Database:
 
 
 def cmd_check(args) -> int:
-    from engine.broker import AlpacaPaperBroker, PaperVerificationError
+    from engine.broker import PaperVerificationError, connect_paper_broker
     cfg, secrets = get_config(), get_secrets()
-    print(f"config OK: {len(cfg.universe.candidates)} candidate symbols, feed={cfg.data.feed}")
+    source = "crypto" if cfg.is_crypto else f"feed={cfg.data.feed}"
+    print(f"config OK [{MARKET}]: {len(cfg.universe.candidates)} candidate symbols, {source}")
     from risk.risk_manager import RiskManager
     db = _db(secrets, "paper")
     rm = RiskManager(db)
@@ -44,15 +47,14 @@ def cmd_check(args) -> int:
           f"exposure {rm.limits.max_portfolio_exposure_pct:.0%}, daily loss {rm.limits.max_daily_loss_pct:.0%}, "
           f"drawdown {rm.limits.max_drawdown_pct:.0%}")
     try:
-        key = secrets.alpaca_api_key.get_secret_value() if secrets.alpaca_api_key else ""
-        sec = secrets.alpaca_secret_key.get_secret_value() if secrets.alpaca_secret_key else ""
-        b = AlpacaPaperBroker(key, sec, cfg.data.feed)
+        check_separate_credentials(secrets)
+        b = connect_paper_broker(cfg, secrets)
         a = b.get_account()
         c = b.get_clock()
         print(f"Alpaca PAPER account verified: status {a.status}, equity ${a.equity:,.2f}, "
               f"cash ${a.cash:,.2f}; market {'OPEN' if c.is_open else 'closed'}")
         px, ts = b.get_latest_price(cfg.universe.benchmark)
-        print(f"market data OK: {cfg.universe.benchmark} last trade ${px:,.2f} at {ts}")
+        print(f"market data OK: {cfg.universe.benchmark} latest price ${px:,.2f} at {ts}")
     except PaperVerificationError as exc:
         print(f"PAPER VERIFICATION FAILED - trading is disabled: {exc}")
         return 2
@@ -98,7 +100,8 @@ def cmd_simulate(args) -> int:
     last = rows[-1]
     print(f"\nsimulation finished: {len(rows)} sessions, final equity ${last['equity']:,.2f}, "
           f"champion {last['champion']}, strategies {last['counts']}")
-    print(f"database: {db_path}  (view with: streamlit run dashboard/app.py -- --mode simulation)")
+    print(f"database: {db_path}  (view with: streamlit run dashboard/app.py -- --mode simulation"
+          f"{' --market crypto' if cfg.is_crypto else ''})")
     return 0
 
 
@@ -117,7 +120,8 @@ def cmd_status(args) -> int:
 
 
 def main(argv=None) -> int:
-    p = argparse.ArgumentParser(description="Autonomous multi-agent trading evolution engine (paper only)")
+    p = argparse.ArgumentParser(description="Autonomous multi-agent trading evolution engine (paper only)",
+                                epilog="--market crypto (anywhere on the line) selects the crypto bot; default is us")
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("check")
     sub.add_parser("run")

@@ -9,7 +9,7 @@ import pandas as pd
 
 from agents.base import BaseAgent
 from agents.llm import LLMAdvisor
-from config.settings import AppConfig
+from config.settings import DAYS_PER_YEAR, AppConfig
 from database.database import Database
 from database.models import ResearchReport
 from engine import indicators as ind
@@ -39,7 +39,7 @@ class MarketResearchAgent(BaseAgent):
         mom20 = ind.roc(c, 20).iloc[-1].dropna()
         vz = ind.zscore(np.log(v.clip(lower=1)), 20).iloc[-1].dropna()
         rv = ind.realized_vol(c, 20).iloc[-1].dropna()
-        rv_pct = ind.rolling_percentile(ind.realized_vol(c, 20), 252).iloc[-1].dropna()
+        rv_pct = ind.rolling_percentile(ind.realized_vol(c, 20), DAYS_PER_YEAR).iloc[-1].dropna()
         breadth = float((c.iloc[-1] > ind.sma(c, 200).iloc[-1]).mean())
         symbols: List[dict] = []
         for s in c.columns:

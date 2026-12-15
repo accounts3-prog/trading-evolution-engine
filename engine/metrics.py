@@ -7,7 +7,9 @@ from typing import Dict, List
 import numpy as np
 import pandas as pd
 
-TRADING_DAYS = 252
+from config.settings import DAYS_PER_YEAR
+
+TRADING_DAYS = DAYS_PER_YEAR     # 252 for stocks, 365 for crypto
 
 
 def max_drawdown(equity: pd.Series) -> float:

@@ -1,6 +1,6 @@
 """Manually clear a trading halt / emergency stop. Operator-only; not reachable from the dashboard.
 
-    python scripts/authorize_recovery.py [--mode paper|simulation] [--unsuspend STRATEGY_ID ...]
+    python scripts/authorize_recovery.py [--mode paper|simulation] [--unsuspend STRATEGY_ID ...] [--market crypto]
 
 Shows the halt, then asks for your name and the exact phrase "I AUTHORIZE RECOVERY".
 Refuses if config/risk_limits.yaml no longer matches the hash recorded by the engine.
@@ -8,7 +8,7 @@ Refuses if config/risk_limits.yaml no longer matches the hash recorded by the en
 import argparse
 
 import _bootstrap  # noqa: F401
-from config.settings import DATA_DIR, default_database_url, get_secrets
+from config.settings import DATA_DIR, MARKET, default_database_url, get_secrets
 from database.database import Database
 from risk.emergency_shutdown import CONFIRMATION_PHRASE, RecoveryRefused, authorize_recovery
 from risk.risk_manager import RiskManager
@@ -31,7 +31,7 @@ def main() -> int:
         print("REFUSED: risk_limits.yaml differs from the version the engine last ran with. "
               "Review the change, restart the engine, then retry.")
         return 2
-    print(f"halt state: {rm.halt_status()}")
+    print(f"[{MARKET}] halt state: {rm.halt_status()}")
     print(f"kill-switch file {ks.name}: {'PRESENT' if ks.exists() else 'absent'}")
     if not rm.is_halted():
         print("nothing to recover")

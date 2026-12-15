@@ -33,6 +33,10 @@ class AlpacaMarketData(MarketDataProvider):
         self._client = StockHistoricalDataClient(api_key, secret_key)
         self._feed = DataFeed(feed)
 
+    @staticmethod
+    def _day(ts: pd.Series) -> pd.Series:
+        return pd.to_datetime(ts).dt.tz_convert("America/New_York").dt.date
+
     @with_retry()
     def _fetch(self, symbols: List[str], start: date, end: date):
         from alpaca.data.enums import Adjustment
@@ -52,10 +56,33 @@ class AlpacaMarketData(MarketDataProvider):
             if df is None or df.empty:
                 continue
             df = df.reset_index()
-            df["day"] = pd.to_datetime(df["timestamp"]).dt.tz_convert("America/New_York").dt.date
+            df["day"] = self._day(df["timestamp"])
+            # the API's end is inclusive: without this, the next day's unfinished crypto bar slips in
+            df = df[df["day"] <= end]
             for sym, g in df.groupby("symbol"):
                 out[sym] = g.set_index("day")[COLS].astype(float).sort_index()
         return out
+
+
+class AlpacaCryptoData(AlpacaMarketData):
+    """Daily crypto bars. A crypto day runs midnight to midnight UTC, every day of the week."""
+
+    def __init__(self, api_key: Optional[str] = None, secret_key: Optional[str] = None):
+        from alpaca.data.historical import CryptoHistoricalDataClient
+        self._client = CryptoHistoricalDataClient(api_key, secret_key)
+
+    @staticmethod
+    def _day(ts: pd.Series) -> pd.Series:
+        return pd.to_datetime(ts).dt.tz_convert("UTC").dt.date
+
+    @with_retry()
+    def _fetch(self, symbols: List[str], start: date, end: date):
+        from alpaca.data.requests import CryptoBarsRequest
+        from alpaca.data.timeframe import TimeFrame
+        return self._client.get_crypto_bars(CryptoBarsRequest(
+            symbol_or_symbols=symbols, timeframe=TimeFrame.Day,
+            start=datetime.combine(start, datetime.min.time(), tzinfo=timezone.utc),
+            end=datetime.combine(end, datetime.min.time(), tzinfo=timezone.utc))).df
 
 
 class SyntheticMarketData(MarketDataProvider):
@@ -63,9 +90,11 @@ class SyntheticMarketData(MarketDataProvider):
     Prices contain trends, mean-reverting stretches and volatility clusters so that every
     strategy family has something to find - and plenty of noise to overfit to."""
 
-    def __init__(self, seed: int = 7, start: date = date(2020, 1, 1), n_days: int = 1500):
+    def __init__(self, seed: int = 7, start: date = date(2020, 1, 1), n_days: int = 1500,
+                 crypto: bool = False):
         self.seed = seed
-        self.calendar = pd.bdate_range(start, periods=n_days).date
+        self.calendar = (pd.date_range if crypto else pd.bdate_range)(start, periods=n_days).date
+        self.vol_scale = 2.5 if crypto else 1.0
         self._cache: Dict[str, pd.DataFrame] = {}
 
     def _series(self, symbol: str) -> pd.DataFrame:
@@ -82,7 +111,7 @@ class SyntheticMarketData(MarketDataProvider):
                 r = rng.integers(0, 3)   # 0 bull, 1 bear, 2 sideways
             regimes[i] = r
         drift = np.select([regimes == 0, regimes == 1], [0.0007, -0.0006], 0.0)
-        vol = np.where(regimes == 1, 0.022, 0.012) * (0.7 + 0.6 * rng.random())
+        vol = np.where(regimes == 1, 0.022, 0.012) * (0.7 + 0.6 * rng.random()) * self.vol_scale
         beta = 0.5 + rng.random()
         idio = rng.normal(0, 1, n)
         ret = drift + vol * (0.6 * beta * market + 0.8 * idio)

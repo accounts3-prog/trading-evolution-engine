@@ -22,14 +22,14 @@ from agents.market_research_agent import MarketResearchAgent
 from agents.risk_agent import RiskAgent
 from agents.strategy_generation_agent import StrategyGenerationAgent
 from agents.supervisor_agent import SupervisorAgent
-from config.settings import DATA_DIR, AppConfig, Secrets
+from config.settings import DATA_DIR, RISK_FILES, US, AppConfig, Secrets, check_separate_credentials
 from database.database import Database
 from database.models import AgentStatus, ResearchReport, StrategyStatus as SS
 from engine.backtesting_engine import build_panel
-from engine.broker import AlpacaPaperBroker, Broker, ClockInfo, SimulatedBroker
+from engine.broker import AlpacaPaperBroker, Broker, ClockInfo, SimulatedBroker, connect_paper_broker
 from engine.evolution_engine import BacktestCache
 from engine.execution_engine import ExecutionEngine
-from engine.market_data import (AlpacaMarketData, MarketDataProvider, MarketDataStore,
+from engine.market_data import (AlpacaCryptoData, AlpacaMarketData, MarketDataProvider, MarketDataStore,
                                 SyntheticMarketData, check_quality, data_hash)
 from engine.strategy_repository import StrategyRepository
 from engine.universe import select_universe
@@ -40,6 +40,7 @@ from risk.risk_manager import RiskManager
 log = logging.getLogger(__name__)
 ET = ZoneInfo("America/New_York")
 BAR_COMPLETE = dtime(16, 15)     # US/Eastern; regular close plus settling time
+CRYPTO_SETTLE = timedelta(minutes=5)   # crypto days end at midnight UTC
 
 
 class TradingEvolutionEngine:
@@ -50,13 +51,17 @@ class TradingEvolutionEngine:
         self.cfg, self.secrets, self.db = cfg, secrets, db
         self.broker, self.provider = broker, provider
         self.clock_fn = clock_fn
+        self.tz = timezone.utc if cfg.is_crypto else ET      # defines what "today" is
+        self._claim_database()
         self.mode = broker.mode
         self.notifier = notifier or Notifier(db, secrets)
         self.store = MarketDataStore(db, provider)
         self.now_naive = lambda: clock_fn().astimezone(timezone.utc).replace(tzinfo=None)
         if risk is None:
             ks = kill_switch or DATA_DIR / ("EMERGENCY_STOP_SIM" if broker.mode == "simulation" else "EMERGENCY_STOP")
-            risk = RiskManager(db, kill_switch=ks, now_fn=self.now_naive)
+            risk = RiskManager(db, limits_path=RISK_FILES[cfg.asset_class], kill_switch=ks, now_fn=self.now_naive)
+        if risk.limits.asset_class != cfg.asset_class:
+            raise RuntimeError("risk limits file is for a different market")
         self.risk = risk
         self.repo = StrategyRepository(db)
         self.rng = random.Random(seed)
@@ -83,12 +88,22 @@ class TradingEvolutionEngine:
     # ------------------------------------------------------------------ factories
     @classmethod
     def for_paper(cls, cfg: AppConfig, secrets: Secrets, db: Database) -> "TradingEvolutionEngine":
-        key = secrets.alpaca_api_key.get_secret_value() if secrets.alpaca_api_key else ""
-        sec = secrets.alpaca_secret_key.get_secret_value() if secrets.alpaca_secret_key else ""
-        broker = AlpacaPaperBroker(key, sec, cfg.data.feed)   # verifies paper account or raises
-        return cls(cfg, secrets, db, broker, AlpacaMarketData(key, sec, cfg.data.feed))
+        check_separate_credentials(secrets)
+        broker = connect_paper_broker(cfg, secrets)           # verifies paper account or raises
+        key, sec = secrets.alpaca_api_key.get_secret_value(), secrets.alpaca_secret_key.get_secret_value()
+        provider = AlpacaCryptoData(key, sec) if cfg.is_crypto else AlpacaMarketData(key, sec, cfg.data.feed)
+        return cls(cfg, secrets, db, broker, provider)
 
     # ------------------------------------------------------------------ helpers
+    def _claim_database(self) -> None:
+        """One database belongs to one market for good, so the two bots can never mix state."""
+        owner = (self.db.get_state("market") or {}).get("asset_class")
+        if owner is None and self.db.get_state("engine"):
+            owner = US                                        # created before the crypto bot existed
+        if owner not in (None, self.cfg.asset_class):
+            raise RuntimeError(f"this database belongs to the {owner} bot - check DATABASE_URL")
+        self.db.set_state("market", {"asset_class": self.cfg.asset_class})
+
     def universe(self) -> List[str]:
         u = self.db.get_state("universe")
         return list(u["symbols"]) if u and u.get("symbols") else list(self.cfg.universe.candidates)
@@ -96,6 +111,8 @@ class TradingEvolutionEngine:
     def last_closed_day(self) -> date:
         """Latest date whose daily bar can be complete. Before the close, today's bar is still forming:
         using it would feed partial prices to research and make the evening cycle look already done."""
+        if self.cfg.is_crypto:
+            return (self.clock_fn().astimezone(timezone.utc) - CRYPTO_SETTLE).date() - timedelta(days=1)
         now = self.clock_fn().astimezone(ET)
         return now.date() if now.time() >= BAR_COMPLETE else now.date() - timedelta(days=1)
 
@@ -115,7 +132,8 @@ class TradingEvolutionEngine:
             except Exception as exc:  # noqa: BLE001
                 log.warning("asset list unavailable (%s); skipping tradability filter", type(exc).__name__)
         sel = select_universe(self.cfg.universe, bars, tradable)
-        q = check_quality({s: bars[s] for s in sel.symbols if s in bars}, as_of, 5, self.cfg.universe.benchmark)
+        q = check_quality({s: bars[s] for s in sel.symbols if s in bars}, as_of,
+                          self.risk.limits.max_bar_age_days, self.cfg.universe.benchmark)
         self.db.set_state("universe", {"symbols": sel.symbols, "rejected": sel.rejected, "as_of": str(as_of),
                                        "quality_ok": q.ok, "quality_issues": q.issues[:20]})
         if not q.ok:
@@ -161,7 +179,7 @@ class TradingEvolutionEngine:
 
     def job_execution(self, now: Optional[datetime] = None) -> dict:
         now = now or self.clock_fn()
-        session = str(now.astimezone(ET).date())
+        session = str(now.astimezone(self.tz).date())
         if (self.db.get_state("last_execution") or {}).get("session") == session:
             # at most one rebalance per trading session, even across restarts
             return {"skipped": f"already executed for session {session}"}
@@ -195,11 +213,11 @@ class TradingEvolutionEngine:
         return self.supervisor.check()
 
     def job_daily_report(self, as_of: Optional[date] = None) -> dict:
-        as_of = as_of or self.clock_fn().astimezone(ET).date()
+        as_of = as_of or self.clock_fn().astimezone(self.tz).date()
         a = self.broker.get_account()
         champ = self.repo.champion()
         counts = self.repo.counts()
-        daily = a.equity / a.last_equity - 1 if a.last_equity else 0.0
+        daily = a.equity / self.risk.daily_base(a) - 1 if a.equity > 0 else 0.0
         start_eq = (self.db.get_state("initial_equity") or {}).get("value", a.equity)
         with self.db.session() as s:
             from database.models import OrderRecord
@@ -231,7 +249,7 @@ class TradingEvolutionEngine:
 
         def cron(hhmm):
             h, m = hhmm.split(":")
-            return CronTrigger(day_of_week="mon-fri", hour=int(h), minute=int(m), timezone=tz)
+            return CronTrigger(day_of_week="*" if self.cfg.is_crypto else "mon-fri", hour=int(h), minute=int(m), timezone=tz)
         return [
             ("data_refresh", self._safe(self.job_data_refresh), cron(sc.data_refresh)),
             ("research_cycle", self._safe(self.job_research_cycle), cron(sc.evolution)),
@@ -329,13 +347,14 @@ class Simulation:
          09:45 ET  execution at the day's open price
          16:00 ET  risk monitoring at the close, broker marks the close
          16:30 ET  data refresh (adds today's bar), research/evolution cycle, daily report
+       Crypto: 00:30 UTC execution, 23:50 UTC monitoring, 00:05 UTC next day refresh/research.
     """
 
     def __init__(self, cfg: AppConfig, secrets: Secrets, db: Database, days: int = 60, seed: int = 7,
                  total_days: int = 1500, research_every: int = 1, kill_switch=None,
                  notifier: Optional[Notifier] = None):
         self.cfg = cfg
-        self.provider = SyntheticMarketData(seed=seed, n_days=total_days)
+        self.provider = SyntheticMarketData(seed=seed, n_days=total_days, crypto=cfg.is_crypto)
         cal = list(self.provider.calendar)
         self.calendar = cal
         self.start_idx = len(cal) - days
@@ -343,7 +362,8 @@ class Simulation:
         self.phase = "open"
         self.research_every = max(1, research_every)
         self.broker = SimulatedBroker(cfg.backtest.initial_capital, self._price, self._clock,
-                                      cfg.backtest.slippage_bps)
+                                      cfg.backtest.slippage_bps,
+                                      fee_bps=cfg.backtest.commission_bps if cfg.is_crypto else 0.0)
         self.engine = TradingEvolutionEngine(cfg, secrets, db, self.broker, self.provider, notifier=notifier,
                                              seed=seed, clock_fn=self._now, kill_switch=kill_switch)
 
@@ -352,6 +372,10 @@ class Simulation:
         return self.calendar[self.i]
 
     def _now(self) -> datetime:
+        if self.cfg.is_crypto:
+            midnight = datetime(self.today.year, self.today.month, self.today.day, tzinfo=timezone.utc)
+            return midnight + {"open": timedelta(minutes=30), "close": timedelta(hours=23, minutes=50),
+                               "after": timedelta(days=1, minutes=5)}[self.phase]
         hh, mm = (9, 45) if self.phase == "open" else (16, 30)
         return datetime(self.today.year, self.today.month, self.today.day, hh, mm, tzinfo=ET).astimezone(timezone.utc)
 
@@ -375,6 +399,8 @@ class Simulation:
         for n, self.i in enumerate(range(self.start_idx, len(self.calendar))):
             self.phase = "open"
             e.job_supervisor()
+            if self.cfg.is_crypto:
+                e.job_risk_monitor()            # fixes the day's starting equity
             ex = e.job_execution(self._now())
             e.job_order_monitor()
             self.phase = "close"

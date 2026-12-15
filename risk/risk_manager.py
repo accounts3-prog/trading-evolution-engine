@@ -22,7 +22,7 @@ from typing import Dict, List, Optional
 import yaml
 from sqlalchemy import func, select
 
-from config.settings import CONFIG_DIR
+from config.settings import MARKET, RISK_FILES
 from database.database import Database
 from database.models import OrderRecord, RiskEvent, RiskState, utcnow
 from engine.broker import AccountInfo, ClockInfo, PositionInfo
@@ -30,7 +30,7 @@ from risk.emergency_shutdown import KILL_SWITCH
 from risk.order_validator import OrderIntent, held, validate_structure
 
 log = logging.getLogger(__name__)
-RISK_FILE = CONFIG_DIR / "risk_limits.yaml"
+RISK_FILE = RISK_FILES[MARKET]
 
 COUNTED_STATUSES_EXCLUDED = ("rejected_risk",)
 INACTIVE_FOR_DUPLICATE = ("rejected_risk", "rejected", "canceled", "expired", "error")
@@ -59,6 +59,7 @@ class RiskLimits:
     require_market_open: bool
     allow_risk_reducing_sells_when_halted: bool
     unusual_activity_orders_5min: int
+    asset_class: str = "us_equity"      # optional key; "crypto" allows fractional BTC/USD-style orders only
     allow_short_selling: bool = field(default=False, init=False)   # hard-coded: never configurable
 
     def __post_init__(self):
@@ -68,6 +69,8 @@ class RiskLimits:
             v = getattr(self, f)
             if not (0 < v <= 1):
                 raise RiskConfigError(f"{f} must be in (0, 1], got {v}")
+        if self.asset_class not in ("us_equity", "crypto"):
+            raise RiskConfigError(f"unknown asset_class {self.asset_class!r}")
         if self.max_portfolio_exposure_pct > 1.0:
             raise RiskConfigError("leverage is not permitted (exposure > 100%)")
         for f in ("max_positions", "max_orders_per_day", "max_orders_per_minute", "max_bar_age_days",
@@ -82,7 +85,8 @@ def load_risk_limits(path: Path = RISK_FILE) -> tuple[RiskLimits, str]:
     raw_bytes = Path(path).read_bytes()
     raw = yaml.safe_load(raw_bytes) or {}
     names = {f.name for f in fields(RiskLimits) if f.init}
-    missing, unknown = names - set(raw), set(raw) - names
+    optional = {"asset_class"}
+    missing, unknown = names - optional - set(raw), set(raw) - names
     if missing:
         raise RiskConfigError(f"risk_limits.yaml missing keys: {sorted(missing)}")
     if unknown:
@@ -197,13 +201,26 @@ class RiskManager:
         self._set("suspended_strategies", {"ids": sorted(ids)})
 
     # ------------------------------------------------------------------ monitoring
+    def daily_base(self, account: AccountInfo) -> float:
+        """Equity that today's P&L is measured from. Stocks: the broker's previous close. Crypto never
+        closes and the broker's figure is stale all weekend, so it is the first equity seen each UTC day
+        (persisted, so a restart cannot reset the daily loss)."""
+        if self.limits.asset_class != "crypto":
+            return account.last_equity if account.last_equity > 0 else account.equity
+        today = str(self.now_fn().date())
+        rec = self._get("day_start_equity") or {}
+        if rec.get("day") != today:
+            rec = {"day": today, "value": account.equity}
+            self._set("day_start_equity", rec)
+        return float(rec["value"])
+
     def monitor(self, account: AccountInfo, now: Optional[datetime] = None) -> Dict[str, float]:
         """Update peak equity, compute daily loss / drawdown, halt on breach. Called every minute."""
         L = self.limits
         peak = self._get("peak_equity") or {"value": account.equity}
         peak_val = max(float(peak["value"]), account.equity)
         self._set("peak_equity", {"value": peak_val})
-        base = account.last_equity if account.last_equity > 0 else account.equity
+        base = self.daily_base(account)
         daily = account.equity / base - 1 if base > 0 else 0.0
         dd = 1 - account.equity / peak_val if peak_val > 0 else 0.0
         exposure = account.long_market_value / account.equity if account.equity > 0 else 0.0
@@ -244,7 +261,7 @@ class RiskManager:
         L = self.limits
         v: List[str] = []
         held_qty = held(ctx.positions, o.symbol)
-        v += validate_structure(o, held_qty)
+        v += validate_structure(o, held_qty, L.asset_class)
         reducing = o.side == "sell" and o.qty <= held_qty + 1e-9
 
         # halts

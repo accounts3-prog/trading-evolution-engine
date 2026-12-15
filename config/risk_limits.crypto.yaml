@@ -1,0 +1,27 @@
+# ---------------------------------------------------------------------------
+# INDEPENDENT RISK LIMITS - CRYPTO BOT
+# ---------------------------------------------------------------------------
+# Same rules as risk_limits.yaml: read only by risk/risk_manager.py, SHA-256 pinned
+# at start-up, edit only while the crypto bot is stopped. Position and exposure limits
+# are half the stock bot's because crypto moves several times as much per day.
+# ---------------------------------------------------------------------------
+
+asset_class: crypto               # only COIN/USD symbols are accepted; fractions allowed
+
+max_position_pct: 0.05            # largest single position, fraction of equity
+max_portfolio_exposure_pct: 0.25  # total long market value / equity
+max_daily_loss_pct: 0.02          # halt new buys after a 2% loss since midnight UTC
+max_drawdown_pct: 0.08            # halt new buys after an 8% drop from peak equity
+max_positions: 5
+max_orders_per_day: 20
+max_orders_per_minute: 5
+max_order_value_usd: 5000.0
+min_order_value_usd: 10.0
+min_share_price_usd: 0.01         # price of one coin
+max_price_deviation_pct: 0.20     # reference price vs last daily close
+max_bar_age_days: 2               # crypto has no weekends, so anything older means a fault
+max_quote_age_seconds: 300
+duplicate_window_minutes: 1200    # under 24h so the same coin may be adjusted on consecutive days
+require_market_open: true         # crypto is always open; this still needs a working broker clock
+allow_risk_reducing_sells_when_halted: true
+unusual_activity_orders_5min: 10

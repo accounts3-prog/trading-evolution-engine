@@ -74,6 +74,33 @@ restarts. Risk monitoring runs every minute, and order and health checks every f
 re-send orders: client order IDs are deterministic, and the session is recorded. Stop it with Ctrl+C for
 a graceful shutdown (jobs finish, the scheduler stops, state is saved).
 
+### Crypto bot (separate, paper only)
+
+A second bot on the same engine trades spot crypto (BTC, ETH, SOL, XRP, LINK, DOGE, AAVE, UNI against USD),
+every day of the week. It shares nothing with the stock bot: own Alpaca paper account, settings, risk
+limits, database, logs and emergency stop. Both can run at once.
+
+1. Create a **second paper account** in Alpaca, generate its API keys, then
+   `Copy-Item .env.crypto.example .env.crypto` and put them there. The bot refuses the stock bot's keys.
+2. Add `--market crypto` to any command or script in this README:
+
+| What | Command |
+|---|---|
+| Verify the account | `& $py main.py check --market crypto` |
+| Start the engine | `& $py main.py run --market crypto` (or `scripts\start_crypto_engine.bat`) |
+| Dashboard on port 8502 | `scripts\start_crypto_dashboard.bat` |
+| Emergency stop | `& $py scripts/emergency_stop.py "reason" --market crypto` |
+| Recovery | `& $py scripts/authorize_recovery.py --market crypto` |
+
+**Each bot has its own emergency stop.** Without `--market crypto`, a command acts on the stock bot.
+
+- **Schedule (UTC, daily):** data 00:05, research 00:08, execution 00:30, report 23:50. It still makes one
+  decision a day from daily bars; 24/7 means seven sessions a week, not constant trading.
+- **Limits (`config/risk_limits.crypto.yaml`):** 5% per position, 25% total, 5 positions, $5,000 per order,
+  2% loss since midnight UTC, 8% drawdown. Only `COIN/USD` symbols, no shorting or leverage.
+- **Costs:** 25 bps Alpaca taker fee plus 25 bps slippage per side, so about 1% per round trip.
+- Alpaca's crypto volume covers only its own small venue, so treat volume-based strategies with suspicion.
+
 ## 4. Emergency stop and recovery
 
 Either of these stops all new orders:
@@ -119,7 +146,7 @@ agents/                    the six agents (below) + optional LLM advisor
 notifications/             local DB + log; optional e-mail / Telegram
 dashboard/                 Streamlit: Overview + 6 pages
 scripts/                   operator CLIs and Windows launchers
-tests/                     74 tests: risk, paper-only guarantees, strategies, backtest, evolution, integration
+tests/                     89 tests: risk, paper-only guarantees, crypto, strategies, backtest, evolution, integration
 ```
 
 ### Agents
@@ -159,7 +186,7 @@ stored permanently.
 Max 10% per position, 50% total exposure, 5 positions, $5,000 per order. Daily loss limit 2% and max
 drawdown 10%; either one halts trading until manual recovery. Max 20 orders/day and 5/minute. Minimum share price $5.
 Price-deviation and stale-data checks, duplicate-order protection, and the market must be open. Long only:
-no shorting, leverage, options, futures or crypto. When halted, only risk-reducing sells are allowed. The file is
+no shorting, leverage, options or futures, and no crypto in the stock bot. When halted, only risk-reducing sells are allowed. The file is
 SHA-256-pinned at start-up. A changed file stops order approval until restart, and no agent can write it.
 
 ---
@@ -183,14 +210,14 @@ SHA-256-pinned at start-up. A changed file stops order approval until restart, a
 | 13 Notifications | done (local + log); e-mail/Telegram code paths untested without credentials |
 | 14 Extended paper observation | **pending**: run `main.py run` for several weeks on your paper account |
 
-Latest results: 74/74 tests pass. An offline 25-day relaxed-gate simulation selects a champion, places
+Latest results: 89/89 tests pass. An offline 25-day relaxed-gate simulation selects a champion, places
 risk-checked orders, and replaces the champion when a challenger qualifies. With the default (strict)
 gates on synthetic random-walk data, most candidates are eliminated at the holdout. This is expected: it
 shows the anti-overfitting gate working.
 
 ## 7. Known limitations and next steps
 
-- No order has been placed through the real paper API yet (that needs a champion).
+- No order has been placed through the real paper API yet, stock or crypto (that needs a champion).
 - Daily bars only; execution is one rebalance per session with market orders. Intraday and limit orders are not implemented.
 - The IEX feed (free) has partial volume. The SIP feed needs an Alpaca data subscription (`data.feed: sip`).
 - The ML family often produces few trades under default thresholds, which is legitimate behaviour.

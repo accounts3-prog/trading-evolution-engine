@@ -1,4 +1,5 @@
 .env
+.env.crypto
 .venv/
 __pycache__/
 *.pyc

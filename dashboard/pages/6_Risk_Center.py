@@ -6,7 +6,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # dashboard/ for `
 import streamlit as st
 import yaml
 
-from common import ROOT, db, frame, header, kill_switch_path
+from common import db, frame, header, kill_switch_path
+from config.settings import MARKET, RISK_FILES
 from database.models import RiskEvent, RiskState
 
 header("Risk Center")
@@ -21,9 +22,9 @@ c[2].metric("Suspended strategies", len((state.get("suspended_strategies") or {}
 st.json(halt, expanded=False)
 
 st.subheader("Risk limits (read-only)")
-st.caption("Loaded from config/risk_limits.yaml (read only here). The engine pins its SHA-256 at start-up; "
+st.caption(f"Loaded from config/{RISK_FILES[MARKET].name} (read only here). The engine pins its SHA-256 at start-up; "
            "changing the file stops order approval until restart.")
-st.json(yaml.safe_load((ROOT / "config" / "risk_limits.yaml").read_text(encoding="utf-8")))
+st.json(yaml.safe_load(RISK_FILES[MARKET].read_text(encoding="utf-8")))
 
 st.subheader("Emergency stop")
 st.warning("Engaging the stop blocks every new order immediately. Clearing it is NOT possible from the dashboard: "

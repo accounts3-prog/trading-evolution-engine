@@ -1,4 +1,4 @@
-"""Online SQLite backup:  python scripts/backup_db.py [--mode paper|simulation] [--keep 14]"""
+"""Online SQLite backup:  python scripts/backup_db.py [--mode paper|simulation] [--keep 14] [--market crypto]"""
 import argparse
 
 import _bootstrap  # noqa: F401

@@ -1,6 +1,6 @@
 """Verify the Alpaca credentials belong to a PAPER account without starting the engine.
 
-    python scripts/verify_paper_account.py
+    python scripts/verify_paper_account.py [--market crypto]
 
 Same check as `python main.py check`. Never prints the keys.
 """

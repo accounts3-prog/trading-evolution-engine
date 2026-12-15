@@ -1,0 +1,79 @@
+# CRYPTO bot settings (used only with --market crypto). The US stock bot uses settings.yaml.
+# Risk limits live in risk_limits.crypto.yaml.
+
+asset_class: crypto
+
+universe:
+  # Spot pairs against USD only. Chosen on 2026-12-15 for a usable quote spread (under about 40 bps) and at
+  # least ~3 years of Alpaca history. Left out: LTC, BCH, AVAX, DOT (a $5,000 order cost 30-65 bps against
+  # the mid price) and coins with under a year of data.
+  candidates: [BTC/USD, ETH/USD, SOL/USD, XRP/USD, LINK/USD, DOGE/USD, AAVE/USD, UNI/USD]
+  benchmark: BTC/USD
+  min_avg_dollar_volume: 500        # trades printed on Alpaca's own venue only, so these figures are tiny
+  min_price: 0.01
+  max_symbols: 10
+  history_days: 1900
+
+data:
+  timeframe: day                     # a crypto day is midnight to midnight UTC, seven days a week
+  max_spread_bps: 100                # a wider quote is treated as "no price" and the coin is skipped
+
+execution:
+  rebalance_band_pct: 0.005          # skip adjustments under 0.5% of equity (full exits always go through)
+
+backtest:
+  commission_bps: 25.0               # Alpaca tier-1 taker fee, charged on every market order
+  slippage_bps: 25.0                 # per side: half the spread plus order book depth
+  initial_capital: 100000.0
+
+validation:
+  train_frac: 0.60
+  validation_frac: 0.20              # remaining 0.20 is the untouched test holdout
+  embargo_days: 5
+  walk_forward_folds: 4
+  min_train_trades: 10
+  min_validation_trades: 5
+  min_train_sharpe: 0.30
+  min_validation_sharpe: 0.20
+  min_test_sharpe: 0.00
+  min_profit_factor: 1.05
+  max_validation_drawdown: 0.25
+  max_test_drawdown: 0.25
+  min_sharpe_retention: 0.30         # validation sharpe >= 30% of train sharpe
+  min_walk_forward_pass_rate: 0.50
+
+evolution:
+  population_size: 12                # candidates generated per cycle
+  max_challengers: 10
+  mutation_rate: 0.35
+  crossover_rate: 0.30
+  random_rate: 0.35                  # remainder = regime-guided generation
+  elite_count: 4
+  duplicate_correlation: 0.99        # daily-return correlation at which two strategies count as copies
+
+paper_trading:
+  min_forward_days: 28               # forward observation before a challenger may compete
+  min_forward_trades: 3
+  min_forward_sharpe: 0.50
+  max_forward_drawdown: 0.15
+  champion_margin: 0.10              # challenger score must beat champion by 10%
+  confirmations_required: 3          # consecutive evaluation cycles
+  elimination_fail_streak: 5         # consecutive failing evaluations before elimination
+  min_days_before_elimination: 42
+  champion_max_drawdown: 0.20        # champion demoted to cash beyond this forward DD
+
+schedule:                            # every day, UTC (00:30 UTC = 4:30 AM in Dubai)
+  timezone: UTC
+  data_refresh: "00:05"              # after the UTC day closes
+  research: "00:08"
+  evolution: "00:08"
+  execution: "00:30"
+  daily_report: "23:50"
+  risk_monitor_seconds: 60
+  supervisor_seconds: 60
+  order_monitor_seconds: 120
+
+agents:
+  llm_enabled: false                 # optional Claude commentary/proposals
+  llm_model: claude-opus-5-5
+  llm_max_calls_per_day: 10

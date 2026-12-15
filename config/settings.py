@@ -5,13 +5,19 @@ Two sources:
   * environment / .env    - secrets and deployment options (never logged, never written to disk)
 
 Risk limits are deliberately NOT loaded here; see risk/risk_manager.py.
+
+One process serves one market. ``--market crypto`` (or TEE_MARKET=crypto) selects the crypto bot, which
+has its own settings, risk limits, .env file, data folder (database, kill switch, backups) and logs.
+Without it everything is exactly the US stock bot.
 """
 from __future__ import annotations
 
 import os
+import re
+import sys
 from functools import lru_cache
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Literal, Optional
 
 import yaml
 from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
@@ -19,8 +25,46 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 CONFIG_DIR = PROJECT_ROOT / "config"
-DATA_DIR = PROJECT_ROOT / "data"
-LOG_DIR = PROJECT_ROOT / "logs"
+US, CRYPTO = "us_equity", "crypto"
+MARKETS = {"us": US, "crypto": CRYPTO}
+
+
+def _selected_market(argv: List[str], env: Optional[str]) -> str:
+    name = env or "us"
+    for i, a in enumerate(argv):
+        if a == "--market":
+            name = argv[i + 1] if i + 1 < len(argv) else ""
+        elif a.startswith("--market="):
+            name = a.split("=", 1)[1]
+    if name.strip().lower() not in MARKETS:
+        # never fall back silently: the operator would be acting on the wrong bot
+        raise SystemExit(f"unknown market {name!r}: use 'us' or 'crypto'")
+    return MARKETS[name.strip().lower()]
+
+
+def _strip_market(argv: List[str]) -> List[str]:
+    """Drop the flag so each script's own argument parser does not need to know about it."""
+    out, skip = [], False
+    for a in argv:
+        if skip:
+            skip = False
+        elif a == "--market":
+            skip = True
+        elif not a.startswith("--market="):
+            out.append(a)
+    return out
+
+
+MARKET = _selected_market(sys.argv[1:], os.environ.get("TEE_MARKET"))
+sys.argv[1:] = _strip_market(sys.argv[1:])
+_SUB = "crypto" if MARKET == CRYPTO else ""
+DATA_DIR = PROJECT_ROOT / "data" / _SUB
+LOG_DIR = PROJECT_ROOT / "logs" / _SUB
+ENV_FILES = {US: PROJECT_ROOT / ".env", CRYPTO: PROJECT_ROOT / ".env.crypto"}
+SETTINGS_FILES = {US: CONFIG_DIR / "settings.yaml", CRYPTO: CONFIG_DIR / "settings.crypto.yaml"}
+RISK_FILES = {US: CONFIG_DIR / "risk_limits.yaml", CRYPTO: CONFIG_DIR / "risk_limits.crypto.yaml"}
+DAYS_PER_YEAR = 365 if MARKET == CRYPTO else 252     # daily bars per year, for annualisation
+CRYPTO_SYMBOL_RE = re.compile(r"^[A-Z0-9]{2,8}/USD$")
 
 
 class UniverseCfg(BaseModel):
@@ -37,7 +81,7 @@ class UniverseCfg(BaseModel):
         out = []
         for s in v:
             s = s.strip().upper()
-            if not s.replace(".", "").isalnum() or len(s) > 10:
+            if not CRYPTO_SYMBOL_RE.match(s) and (not s.replace(".", "").isalnum() or len(s) > 10):
                 raise ValueError(f"invalid symbol {s!r}")
             out.append(s)
         if not out:
@@ -48,6 +92,7 @@ class UniverseCfg(BaseModel):
 class DataCfg(BaseModel):
     feed: str = "iex"
     timeframe: str = "day"
+    max_spread_bps: float = Field(100.0, gt=0, le=1000)   # crypto: wider quotes are treated as "no price"
 
     @field_validator("feed")
     @classmethod
@@ -108,6 +153,12 @@ class PaperTradingCfg(BaseModel):
     champion_max_drawdown: float = 0.20
 
 
+class ExecutionCfg(BaseModel):
+    # Fractional (crypto) orders only: ignore adjustments smaller than this fraction of equity, so fees
+    # are not wasted on daily drift. Full exits are never ignored.
+    rebalance_band_pct: float = Field(0.005, ge=0, le=0.05)
+
+
 class ScheduleCfg(BaseModel):
     timezone: str = "America/New_York"
     data_refresh: str = "16:30"
@@ -135,20 +186,33 @@ class AgentsCfg(BaseModel):
 
 
 class AppConfig(BaseModel):
+    asset_class: Literal["us_equity", "crypto"] = US
     universe: UniverseCfg
     data: DataCfg = DataCfg()
     backtest: BacktestCfg = BacktestCfg()
     validation: ValidationCfg = ValidationCfg()
     evolution: EvolutionCfg = EvolutionCfg()
     paper_trading: PaperTradingCfg = PaperTradingCfg()
+    execution: ExecutionCfg = ExecutionCfg()
     schedule: ScheduleCfg = ScheduleCfg()
     agents: AgentsCfg = AgentsCfg()
+
+    @property
+    def is_crypto(self) -> bool:
+        return self.asset_class == CRYPTO
+
+    @model_validator(mode="after")
+    def _one_market(self):
+        for s in [*self.universe.candidates, self.universe.benchmark]:
+            if ("/" in s) != self.is_crypto:
+                raise ValueError(f"symbol {s} does not belong to asset_class {self.asset_class}")
+        return self
 
 
 class Secrets(BaseSettings):
     """Secrets from environment / .env. SecretStr keeps values out of repr() and logs."""
 
-    model_config = SettingsConfigDict(env_file=str(PROJECT_ROOT / ".env"), extra="ignore")
+    model_config = SettingsConfigDict(env_file=str(ENV_FILES[MARKET]), extra="ignore")
 
     alpaca_api_key: Optional[SecretStr] = None
     alpaca_secret_key: Optional[SecretStr] = None
@@ -174,7 +238,7 @@ class Secrets(BaseSettings):
 
 
 def load_config(path: Optional[Path] = None) -> AppConfig:
-    path = path or CONFIG_DIR / "settings.yaml"
+    path = path or SETTINGS_FILES[MARKET]
     with open(path, "r", encoding="utf-8") as fh:
         raw = yaml.safe_load(fh) or {}
     return AppConfig.model_validate(raw)
@@ -187,6 +251,18 @@ def get_config() -> AppConfig:
 
 def get_secrets() -> Secrets:
     return Secrets()
+
+
+def check_separate_credentials(own: Secrets) -> None:
+    """The crypto and stock bots must not share one paper account: balances and risk limits would mix."""
+    if MARKET != CRYPTO:
+        return
+    other = Secrets(_env_file=str(ENV_FILES[US]))
+    if own.alpaca_api_key and other.alpaca_api_key and \
+            own.alpaca_api_key.get_secret_value() == other.alpaca_api_key.get_secret_value():
+        raise SystemExit("REFUSED: the crypto bot is using the same API key as the stock bot. Create a second "
+                         "Alpaca paper account and put its keys in .env.crypto (and do not set ALPACA_API_KEY "
+                         "as a Windows environment variable).")
 
 
 def default_database_url(mode: str) -> str:
