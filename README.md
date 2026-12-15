@@ -60,7 +60,7 @@ $py = "$env:USERPROFILE\.venvs\tee\Scripts\python.exe"
 | Offline end-to-end simulation (no keys needed) | `& $py main.py simulate --days 60 --fresh` |
 | One research cycle on real data, no trading | `& $py main.py research-once` |
 | Start the scheduled paper-trading engine | `& $py main.py run` (or `scripts\start_engine.bat`) |
-| Dashboard (paper DB) | `& $py -m streamlit run dashboard/app.py` (or `scripts\start_dashboard.bat`) |
+| Dashboard for both bots (this PC only) | `& $py -m streamlit run dashboard/app.py` (or `scripts\start_dashboard.bat`) |
 | Dashboard (simulation DB) | `& $py -m streamlit run dashboard/app.py -- --mode simulation` |
 | Engine state | `& $py main.py status [--mode simulation]` |
 | Tests | `& $py -m pytest tests -q` |
@@ -88,7 +88,7 @@ limits, database, logs and emergency stop. Both can run at once.
 |---|---|
 | Verify the account | `& $py main.py check --market crypto` |
 | Start the engine | `& $py main.py run --market crypto` (or `scripts\start_crypto_engine.bat`) |
-| Dashboard on port 8502 | `scripts\start_crypto_dashboard.bat` |
+| Same dashboard, opening on the crypto bot (port 8502) | `scripts\start_crypto_dashboard.bat` |
 | Emergency stop | `& $py scripts/emergency_stop.py "reason" --market crypto` |
 | Recovery | `& $py scripts/authorize_recovery.py --market crypto` |
 
@@ -147,7 +147,7 @@ engine/
 risk/                      deterministic risk manager, order validator, emergency shutdown
 agents/                    the six agents (below) + optional LLM advisor
 notifications/             local DB + log; optional e-mail / Telegram
-dashboard/                 Streamlit: Overview + 6 pages
+dashboard/                 Streamlit: app.py, views/ (7 pages), plain.py (everyday wording). Shows both bots
 scripts/                   operator CLIs and Windows launchers
 tests/                     92 tests: risk, paper-only guarantees, crypto, strategies, backtest, evolution, integration
 ```

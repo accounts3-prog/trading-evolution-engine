@@ -57,9 +57,14 @@ def _strip_market(argv: List[str]) -> List[str]:
 
 MARKET = _selected_market(sys.argv[1:], os.environ.get("TEE_MARKET"))
 sys.argv[1:] = _strip_market(sys.argv[1:])
-_SUB = "crypto" if MARKET == CRYPTO else ""
-DATA_DIR = PROJECT_ROOT / "data" / _SUB
-LOG_DIR = PROJECT_ROOT / "logs" / _SUB
+
+
+def data_dir(market: str) -> Path:
+    return PROJECT_ROOT / "data" / ("crypto" if market == CRYPTO else "")
+
+
+DATA_DIR = data_dir(MARKET)
+LOG_DIR = PROJECT_ROOT / "logs" / ("crypto" if MARKET == CRYPTO else "")
 ENV_FILES = {US: PROJECT_ROOT / ".env", CRYPTO: PROJECT_ROOT / ".env.crypto"}
 SETTINGS_FILES = {US: CONFIG_DIR / "settings.yaml", CRYPTO: CONFIG_DIR / "settings.crypto.yaml"}
 RISK_FILES = {US: CONFIG_DIR / "risk_limits.yaml", CRYPTO: CONFIG_DIR / "risk_limits.crypto.yaml"}

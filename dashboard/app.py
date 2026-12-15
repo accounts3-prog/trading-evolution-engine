@@ -1,46 +1,38 @@
-"""Overview page. Run:  streamlit run dashboard/app.py  [-- --mode simulation]"""
-import plotly.express as px
+"""Dashboard for both bots. Run:  streamlit run dashboard/app.py  [-- --mode simulation] [-- --market crypto]"""
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 import streamlit as st
 
-from common import db, frame, header, pct
-from database.models import EquitySnapshot, Strategy, StrategyStatus
-from engine.strategy_repository import StrategyRepository
+from common import BOTS, MARKET, mode
 
-header("Overview")
-d = db()
-repo = StrategyRepository(d)
-counts = repo.counts()
-champ = repo.champion()
-snaps = frame(EquitySnapshot, EquitySnapshot.ts, limit=5000).sort_values("ts")
-health = d.get_state("health") or {}
-regime = (d.get_state("market_regime") or {}).get("regime", "unknown")
-
-c = st.columns(5)
-if len(snaps):
-    last = snaps.iloc[-1]
-    init = (d.get_state("initial_equity") or {}).get("value") or snaps.iloc[0]["equity"]
-    c[0].metric("Equity", f"${last['equity']:,.0f}", pct(last["equity"] / init - 1))
-    c[1].metric("Cash", f"${last['cash']:,.0f}")
-    c[2].metric("Invested", f"${last['long_market_value']:,.0f}")
-else:
-    c[0].metric("Equity", "-")
-c[3].metric("Champion", champ.id if champ else "cash (none qualified)")
-c[4].metric("Regime", regime)
-
-st.subheader("System health")
-h = st.columns(4)
-h[0].metric("Healthy", "yes" if health.get("healthy") else "no")
-h[1].metric("Risk config integrity", "ok" if health.get("risk_config_integrity") else "CHECK")
-h[2].metric("Latest bar", health.get("latest_bar") or "-")
-h[3].metric("Last check", str(health.get("ts", "-"))[:19])
-for msg in health.get("critical", []):
-    st.error(msg)
-for msg in health.get("warnings", []):
-    st.warning(msg)
-
-if len(snaps):
-    st.subheader("Equity curve")
-    st.plotly_chart(px.line(snaps, x="ts", y="equity"), width="stretch")
-
-st.subheader("Strategy pipeline")
-st.bar_chart({k: counts.get(k, 0) for k in StrategyStatus.ALL})
+st.set_page_config(page_title="Trading bots", page_icon=":material/monitoring:", layout="wide")
+# Streamlit cuts numbers off ("$10...") in a narrow window. Let the cards wrap onto a new line instead.
+st.html("""<style>
+[data-testid="stHorizontalBlock"] {flex-wrap: wrap}
+[data-testid="stColumn"] {min-width: min(100%, 10rem)}
+[data-testid="stColumn"] [data-testid="stColumn"] {min-width: 4.5rem}
+[data-testid="stColumn"]:has(h4) {min-width: min(100%, 17rem)}
+[data-testid="stMainBlockContainer"] {padding-top: 3.5rem; max-width: 75rem}
+</style>""")
+P = "views/"
+page = st.navigation({
+    "": [st.Page(P + "1_Home.py", title="Home", icon=":material/home:", default=True),
+         st.Page(P + "3_Strategy_Arena.py", title="Strategies", icon=":material/lightbulb:"),
+         st.Page(P + "5_Trading_Terminal.py", title="Trades", icon=":material/swap_horiz:"),
+         st.Page(P + "6_Risk_Center.py", title="Safety", icon=":material/shield:")],
+    "Behind the scenes": [
+        st.Page(P + "4_Evolution_Lab.py", title="Progress", icon=":material/trending_up:"),
+        st.Page(P + "2_Agent_Control_Center.py", title="Helpers", icon=":material/groups:"),
+        st.Page(P + "7_Research_Journal.py", title="Diary", icon=":material/menu_book:")],
+})
+with st.sidebar:
+    if "market" not in st.session_state:
+        st.session_state["market"] = MARKET
+    st.segmented_control("Which bot?", list(BOTS), format_func=BOTS.get, key="market", required=True,
+                         width="stretch")
+    st.caption("Practice money only. This system cannot trade real money."
+               + ("  \n**Showing the simulation, not your real bots.**" if mode() == "simulation" else ""))
+page.run()

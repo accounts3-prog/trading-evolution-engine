@@ -1,0 +1,35 @@
+[server]
+address = "localhost"
+
+[browser]
+gatherUsageStats = false
+
+[client]
+toolbarMode = "minimal"
+
+[theme]
+font = "'Segoe UI Variable Text', 'Segoe UI', system-ui, sans-serif"
+baseRadius = "0.6rem"
+showWidgetBorder = true
+
+[theme.light]
+primaryColor = "#1b64be"
+backgroundColor = "#ffffff"
+secondaryBackgroundColor = "#f1f4f8"
+textColor = "#191c21"
+borderColor = "#dfe3e8"
+
+[theme.light.sidebar]
+backgroundColor = "#f5f7fa"
+secondaryBackgroundColor = "#ffffff"
+
+[theme.dark]
+primaryColor = "#519ced"
+backgroundColor = "#14171b"
+secondaryBackgroundColor = "#1d2126"
+textColor = "#eceef1"
+borderColor = "#333941"
+
+[theme.dark.sidebar]
+backgroundColor = "#1a1d22"
+secondaryBackgroundColor = "#262b32"
