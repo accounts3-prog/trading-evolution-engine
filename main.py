@@ -21,7 +21,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from config.logging_setup import setup_logging  # noqa: E402
-from config.settings import MARKET, check_separate_credentials, default_database_url, ensure_dirs, get_config, get_secrets  # noqa: E402
+from config.settings import DATA_DIR, MARKET, check_separate_credentials, default_database_url, ensure_dirs, get_config, get_secrets  # noqa: E402
 from database.database import Database  # noqa: E402
 
 log = logging.getLogger("main")
@@ -66,10 +66,16 @@ def cmd_check(args) -> int:
 
 def cmd_run(args) -> int:
     from engine.orchestrator import TradingEvolutionEngine
+    from engine.single_instance import AlreadyRunning, hold_lock
     cfg, secrets = get_config(), get_secrets()
     if secrets.engine_mode != "paper":
         print("ENGINE_MODE must be 'paper' for `run` (use `simulate` for offline mode)")
         return 1
+    try:
+        lock = hold_lock(DATA_DIR / "engine.lock")  # noqa: F841 - held until the process ends
+    except AlreadyRunning:
+        print(f"This bot [{MARKET}] is already running in another window. Nothing was started.")
+        return 4
     db = _db(secrets, "paper")
     engine = TradingEvolutionEngine.for_paper(cfg, secrets, db)   # raises if not a paper account
     engine.start(block=True)

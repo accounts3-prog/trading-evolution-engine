@@ -69,8 +69,12 @@ $py = "$env:USERPROFILE\.venvs\tee\Scripts\python.exe"
 daily report and DB backup 17:30. Execution runs at 09:45 and rebalances once per session, even across
 restarts. Risk monitoring runs every minute, and order and health checks every few minutes.
 
-**Unattended running:** create a Windows Task Scheduler task "At log on" that runs
-`scripts\start_engine.bat`. On restart, the engine recovers its state from the database. It does not
+**Start everything:** `scripts\start_all.bat` opens both bots and the dashboard in minimised windows. It skips
+whatever is already running and waits for the internet if needed. To run it at every Windows sign-in, use
+`scripts\autostart_on.bat`; `scripts\autostart_off.bat` undoes that. After a reboot nothing runs until you
+sign in. A bot never runs twice: a second copy says so and exits.
+
+On restart, the engine recovers its state from the database. It does not
 re-send orders: client order IDs are deterministic, and the session is recorded. Stop it with Ctrl+C for
 a graceful shutdown (jobs finish, the scheduler stops, state is saved).
 
