@@ -10,11 +10,22 @@ current champion on the same window. It holds cash when nothing qualifies.
 > it stops. There is no live mode, no live endpoint, no live-credential support and no mode switching.
 > Tests enforce all of this (`tests/test_paper_only.py`).
 
-This is research software. Nothing it produces is investment advice, and paper results do not predict real results.
+This is research software, shared as is under the [MIT licence](LICENSE). Nothing it produces is investment advice,
+and paper results do not predict real results.
+
+**Just want to look around?** Do step 1, then run the simulation and the simulation dashboard from step 3. They use
+made-up prices and need no Alpaca account or keys. To change something, see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ---
 
 ## 1. Install (Windows 11)
+
+```powershell
+git clone https://github.com/accounts3-prog/trading-evolution-engine.git
+```
+```powershell
+cd trading-evolution-engine
+```
 
 Needs Python 3.12 and Git. If `python` is not on PATH, [uv](https://docs.astral.sh/uv/) can install one.
 
@@ -158,7 +169,7 @@ agents/                    the six agents (below) + optional LLM advisor
 notifications/             local DB + log; optional e-mail / Telegram
 dashboard/                 Streamlit: app.py, views/ (7 pages), plain.py (everyday wording). Shows both bots
 scripts/                   operator CLIs and Windows launchers
-tests/                     92 tests: risk, paper-only guarantees, crypto, strategies, backtest, evolution, integration
+tests/                     risk, paper-only guarantees, crypto, strategies, backtest, evolution, catch-up, dashboard
 ```
 
 ### Agents
@@ -222,7 +233,7 @@ SHA-256-pinned at start-up. A changed file stops order approval until restart, a
 | 13 Notifications | done (local + log); e-mail/Telegram code paths untested without credentials |
 | 14 Extended paper observation | **pending**: run `main.py run` for several weeks on your paper account |
 
-Latest results: 92/92 tests pass. An offline 25-day relaxed-gate simulation selects a champion, places
+Latest results: 131/131 tests pass. An offline 25-day relaxed-gate simulation selects a champion, places
 risk-checked orders, and replaces the champion when a challenger qualifies. With the default (strict)
 gates on synthetic random-walk data, most candidates are eliminated at the holdout. This is expected: it
 shows the anti-overfitting gate working.
