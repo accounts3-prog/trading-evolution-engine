@@ -6,6 +6,7 @@ Simulation    : SimulatedBroker + SyntheticMarketData, deterministic day-by-day 
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import logging
 import random
@@ -42,6 +43,18 @@ log = logging.getLogger(__name__)
 ET = ZoneInfo("America/New_York")
 BAR_COMPLETE = dtime(16, 15)     # US/Eastern; regular close plus settling time
 CRYPTO_SETTLE = timedelta(minutes=5)   # crypto days end at midnight UTC
+CATCH_UP_SECONDS = 120
+CATCH_UP_GRACE = 6               # minutes after a scheduled time before a job counts as missed (scheduler grace is 5)
+LAST_LATE_EXECUTION = {"us_equity": dtime(15, 45), "crypto": dtime(23, 0)}   # in the bot's own time zone
+
+
+def _exclusive(fn):
+    """Daily jobs never overlap, so a scheduled run and a catch-up run cannot both do the same work."""
+    @functools.wraps(fn)
+    def wrapped(self, *a, **k):
+        with self._daily_lock:
+            return fn(self, *a, **k)
+    return wrapped
 
 
 class TradingEvolutionEngine:
@@ -82,6 +95,8 @@ class TradingEvolutionEngine:
                                           restart_hook=self._ensure_jobs, clock_fn=clock_fn)
         self.scheduler = None
         self._stop = threading.Event()
+        self._daily_lock = threading.RLock()
+        self._retry_at: Dict[str, datetime] = {}
         self._last_snapshot = 0.0
         db.set_state("engine", {"mode": self.mode, "risk_limits_sha256": self.risk.limits_hash,
                                 "started": datetime.now(timezone.utc).isoformat()})
@@ -147,6 +162,7 @@ class TradingEvolutionEngine:
                                end=as_of)
 
     # ------------------------------------------------------------------ jobs
+    @_exclusive
     def job_data_refresh(self, as_of: Optional[date] = None) -> dict:
         as_of = as_of or self.last_closed_day()
         self.store.refresh(self.cfg.universe.candidates, as_of, self.cfg.universe.history_days)
@@ -166,6 +182,7 @@ class TradingEvolutionEngine:
             self.notifier.notify("warning", "system_failure", "Data quality issues: " + "; ".join(q.issues[:5]))
         return {"symbols": sel.symbols, "quality_ok": q.ok}
 
+    @_exclusive
     def job_research_cycle(self, as_of: Optional[date] = None, force: bool = False) -> dict:
         as_of = as_of or self.last_closed_day()
         bars = self._load(as_of)
@@ -203,6 +220,7 @@ class TradingEvolutionEngine:
             return "emergency stop engaged"
         return None
 
+    @_exclusive
     def job_execution(self, now: Optional[datetime] = None) -> dict:
         now = now or self.clock_fn()
         session = str(now.astimezone(self.tz).date())
@@ -238,6 +256,7 @@ class TradingEvolutionEngine:
     def job_supervisor(self) -> dict:
         return self.supervisor.check()
 
+    @_exclusive
     def job_daily_report(self, as_of: Optional[date] = None) -> dict:
         as_of = as_of or self.clock_fn().astimezone(self.tz).date()
         a = self.broker.get_account()
@@ -262,9 +281,82 @@ class TradingEvolutionEngine:
         self.notifier.notify("info", "daily_summary", text)
         if abs(daily) > 0.015:
             self.notifier.notify("warning", "performance", f"Large daily move {daily:+.2%}")
+        self._backup()
+        return payload
+
+    def _backup(self) -> None:
         if self.db.is_sqlite and self.mode != "simulation":
             self.db.backup(DATA_DIR / "backups")
-        return payload
+            self.db.set_state("last_backup", {"ts": self.clock_fn().isoformat()})
+
+    # ------------------------------------------------------------------ catch-up after sleep or downtime
+    def job_catch_up(self) -> List[str]:
+        """Do the daily work that was missed while the computer slept. Runs every two minutes and normally
+        finds nothing to do. It calls the same jobs as the schedule, so every risk check, the emergency stop
+        and the one-rebalance-per-session rule apply unchanged. Returns what it did."""
+        with self._daily_lock:
+            now = self.clock_fn()
+            local = now.astimezone(ZoneInfo(self.cfg.schedule.timezone))
+            done: List[str] = []
+            if self._near_daily_jobs(local):
+                return done                                  # the schedule is about to do it, or doing it
+            bench = self.cfg.universe.benchmark
+            due = self.last_closed_day()
+            while not self.cfg.is_crypto and due.weekday() >= 5:
+                due -= timedelta(days=1)
+            last = self.store.last_day(bench)
+            if (last is None or last < due) and self._may_try("data", now, minutes=5):
+                self.job_data_refresh()                      # raises while offline; tried again in 5 minutes
+                if self.store.last_day(bench) == last:       # holiday, or not published yet
+                    self._retry_at["data"] = now + timedelta(hours=1)
+                else:
+                    done.append("data")
+                    self.job_supervisor()                    # lifts a "stale data" suspension straight away
+            last = self.store.last_day(bench)
+            if last and (self.db.get_state("last_research") or {}).get("bar") != str(last) \
+                    and self._may_try("research", now, minutes=30):
+                self.job_research_cycle()
+                done.append("research")
+            if self._execution_missed(local) and self._may_try("execution", now, minutes=5):
+                if "skipped" not in self.job_execution(now):
+                    done.append("execution")
+            backup = (self.db.get_state("last_backup") or {}).get("ts")
+            if (backup is None or now - datetime.fromisoformat(backup) > timedelta(hours=25)) \
+                    and self._may_try("backup", now, minutes=60):
+                self._backup()
+                done.append("backup")
+            if done:
+                log.info("caught up on missed work: %s", ", ".join(done))
+            return done
+
+    def _may_try(self, what: str, now: datetime, minutes: int) -> bool:
+        if now < self._retry_at.get(what, now):
+            return False
+        self._retry_at[what] = now + timedelta(minutes=minutes)
+        return True
+
+    def _near_daily_jobs(self, local: datetime) -> bool:
+        """From shortly before the scheduled data refresh until the research after it has had its turn. Also
+        keeps research away from a daily bar that has closed but is not final yet."""
+        def minutes(hhmm: str) -> int:
+            h, m = hhmm.split(":")
+            return int(h) * 60 + int(m)
+        start = minutes(self.cfg.schedule.data_refresh) - 20
+        length = minutes(self.cfg.schedule.evolution) + CATCH_UP_GRACE - start
+        return (local.hour * 60 + local.minute - start) % 1440 < length
+
+    def _execution_missed(self, local: datetime) -> bool:
+        """Today's rebalance has not happened, its time has passed, and it is not too late to do it."""
+        h, m = map(int, self.cfg.schedule.execution.split(":"))
+        first = local.replace(hour=h, minute=m, second=0, microsecond=0) + timedelta(minutes=CATCH_UP_GRACE)
+        if local < first or local.time() >= LAST_LATE_EXECUTION[self.cfg.asset_class]:
+            return False
+        session = local.date()
+        if (self.db.get_state("last_execution") or {}).get("session") == str(session) or self.execution_blocked():
+            return False
+        if self.execution.has_orders_for(session):           # it was interrupted half-way: leave it for tomorrow
+            return False
+        return self.broker.get_clock().is_open               # also covers weekends, holidays and half days
 
     # ------------------------------------------------------------------ live scheduling
     def _job_specs(self):
@@ -284,6 +376,7 @@ class TradingEvolutionEngine:
             ("risk_monitor", self._safe(self.job_risk_monitor), IntervalTrigger(seconds=sc.risk_monitor_seconds)),
             ("order_monitor", self._safe(self.job_order_monitor), IntervalTrigger(seconds=sc.order_monitor_seconds)),
             ("supervisor", self._safe(self.job_supervisor), IntervalTrigger(seconds=sc.supervisor_seconds)),
+            ("catch_up", self._safe(self.job_catch_up), IntervalTrigger(seconds=CATCH_UP_SECONDS)),
         ]
 
     def _safe(self, fn):

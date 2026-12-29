@@ -74,6 +74,11 @@ whatever is already running and waits for the internet if needed. To run it at e
 `scripts\autostart_on.bat`; `scripts\autostart_off.bat` undoes that. After a reboot nothing runs until you
 sign in. A bot never runs twice: a second copy says so and exits.
 
+**If the PC sleeps:** the bots sleep too. Within a few minutes of waking they fetch missing prices, run the missed
+research, make a backup, and do the day's rebalance if the market is still open (stocks until 15:45 ET, crypto until
+23:00 UTC). A session that has already traded is never repeated. An end-of-day report that was missed is not
+written later. US trades still need the PC awake at some point during US market hours.
+
 On restart, the engine recovers its state from the database. It does not
 re-send orders: client order IDs are deterministic, and the session is recorded. Stop it with Ctrl+C for
 a graceful shutdown (jobs finish, the scheduler stops, state is saved).

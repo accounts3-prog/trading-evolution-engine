@@ -68,6 +68,13 @@ class ExecutionEngine:
             q[sym] = q.get(sym, 0.0) + (f if side == "buy" else -f)
         return {k: v for k, v in q.items() if v > 1e-9}
 
+    def has_orders_for(self, day: date) -> bool:
+        """Was any order already sent (or about to be sent) for this session? Risk rejections do not count."""
+        with self.db.session() as s:
+            return s.execute(select(OrderRecord.id).where(
+                OrderRecord.mode == self.broker.mode, OrderRecord.status != "rejected_risk",
+                OrderRecord.client_order_id.startswith(f"tee-{day:%Y%m%d}-")).limit(1)).first() is not None
+
     # ------------------------------------------------------------------ context
     def build_context(self, now: datetime, bars) -> RiskContext:
         account = self.broker.get_account()
